@@ -40,6 +40,11 @@ _status = {"current": __version__, "latest": None, "phase": "idle",
 _lock = threading.Lock()
 
 
+def auto_update_enabled():
+    """自动更新总开关：暂时屏蔽，默认返回 False；恢复时改成 return True。"""
+    return False
+
+
 def parse_version(s):
     """'v1.2.10' → (1, 2, 10)；解析不了返回 None。"""
     m = re.match(r"^\s*v?(\d+(?:\.\d+)*)\s*$", s or "")
@@ -160,6 +165,10 @@ def _install(state, close_main_window):
 
 def start(state, close_main_window, show_main_window):
     """后台线程：定时检查 + 接主界面/托盘的安装请求。state["update_install"] 供托盘菜单直接调用。"""
+    if not auto_update_enabled():
+        print("[update] 自动更新已暂时屏蔽")
+        STATUS_FILE.unlink(missing_ok=True)  # 清掉旧状态，避免主界面残留更新横条
+        return
     if not getattr(sys, "frozen", False):
         print(f"[update] 开发版（{__version__}）不检查更新")
         return

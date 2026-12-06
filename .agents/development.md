@@ -62,6 +62,7 @@ https://modelscope.cn/api/v1/models/frankzch/Qwen3-ASR-1.7B-GGUF/repo?Revision=m
 - 需要重启才生效的设置：关窗时 `dirty` → `api.restart()` + `api.close()`；后端 `_close_main_window()` 会结束 UI 进程，新后端不会再自动弹窗，下次点托盘是冷启动（和旧行为一致）。
 - 启动自动弹主界面只发生在 `first_run`（`.launch_count == 0`）。下载完模型自我重启那一趟由 `_auto_restart_when_ready()` 先写一次性标记 `.open_main_after_restart`，新进程读取并消费它。不要改回「前两次启动都弹」，正常重启两次会莫名其妙连续弹设置窗。
 - `start.ps1` 在拉起新后端前会关掉遗留的主界面子进程并清理 `.ui_main.pid`；`stop.ps1` 也会把 `saymore.ui.main_window` 一并停掉。常驻窗口虽有后端 pid 监视会自动退出，但硬杀/崩溃场景可能留下隐藏进程，启动前清理一次最稳，也避免「重开 start 看起来像又自动弹了设置窗」。
+- 语音留存开关 `save_audio`（设置 → 通用设置 → 留存语音数据，**默认关闭**）：`transcribe()` 只有在开时才把 `(audio, sr, text, conf)` 攒进 `state["_seg_audio"]`，成功发送时 `flush_pending_audio()` 写 `logs/audio/YYYYMMDD/*.wav` + `asr_log.jsonl`；关闭后完全不落盘，也不建目录，已有旧文件不清理。约 1.9MB/分钟（16k/mono/16bit）。config_version 4 会把旧配置里自动补的 True 一次性迁成 False；用户在当前版本显式开启的值保留。别在别处绕过这个开关直接调 `audio_log.save()`。
 
 ## 已知待确认项
 

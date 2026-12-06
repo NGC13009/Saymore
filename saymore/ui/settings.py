@@ -22,6 +22,9 @@ CATEGORIES = [
     ("通用设置", "", [
         ("autostart", "开机自启", "登录 Windows 时自动在后台启动 Saymore",
          "bool", None),
+        ("save_audio", "留存语音数据",
+         "每次发送时把语音 wav 和转写文本存到 logs/audio，供以后优化识别模型；约 1.9MB/分钟，默认关闭。开启后才会写入，关闭后已存的旧文件不会自动删除",
+         "bool", None),
         ("overlay_always_visible", "常驻显示猫猫球",
          "关闭时只在录音、识别、整理、发送过程中出现，发送完成即隐藏；开启后始终显示",
          "bool", None),

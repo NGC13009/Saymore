@@ -9,6 +9,14 @@ def _rel(tag="v1.3.0", body="", assets=None):
                  "browser_download_url": "https://example/setup.exe", "size": 123}]}
 
 
+def test_auto_update_is_disabled():
+    """临时屏蔽自动更新：总开关默认 False，start() 不注册安装入口。"""
+    assert updater.auto_update_enabled() is False
+    state = {}
+    updater.start(state, lambda: None, lambda: None)
+    assert "update_install" not in state
+
+
 def test_version_compare():
     assert updater.is_newer("1.2.10", "1.2.9")
     assert updater.is_newer("v1.3", "1.2.9")

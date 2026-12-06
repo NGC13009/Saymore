@@ -552,7 +552,7 @@ def main():
             return None
         if converter is not None:
             text = converter.convert(text)
-        if cfg.get("save_audio", True):
+        if cfg.get("save_audio", False):
             state["_seg_audio"] = (audio, sr, text, conf)  # 先攒着，只有真正发送才落盘（见 flush_pending_audio）；没发送/回退则丢弃，不留噪音
         return text
 

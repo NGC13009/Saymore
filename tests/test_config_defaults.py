@@ -69,33 +69,57 @@ class ConfigMigrationTest(unittest.TestCase):
         cfg, saved = self._load({"ptt_key": "right alt"})
         self.assertEqual(cfg["ptt_key"], "caps lock")
         self.assertEqual(saved["ptt_key"], "caps lock")
-        self.assertEqual(saved["config_version"], 3)
+        self.assertEqual(saved["config_version"], 4)
 
     def test_explicit_non_default_key_is_kept(self):
         """用户显式设置过的按键不在迁移范围里。"""
         cfg, saved = self._load({"ptt_key": "f8", "config_version": 1})
         self.assertEqual(cfg["ptt_key"], "f8")
         self.assertEqual(saved["ptt_key"], "f8")
-        self.assertEqual(saved["config_version"], 3)
+        self.assertEqual(saved["config_version"], 4)
 
     def test_migrated_key_is_not_overwritten_on_next_load(self):
         """迁移只做一次：之后用户手动改回 right alt 不会被反复覆盖。"""
         cfg, saved = self._load({"ptt_key": "right alt", "config_version": 2})
         self.assertEqual(cfg["ptt_key"], "right alt")
-        self.assertEqual(saved["config_version"], 3)
+        self.assertEqual(saved["config_version"], 4)
 
     def test_old_default_auto_enter_migrates_off(self):
         """早期版本默认每句后按回车；升级后一次性关闭，避免句子被自动提交/换行。"""
         cfg, saved = self._load({"auto_enter": True})
         self.assertFalse(cfg["auto_enter"])
         self.assertFalse(saved["auto_enter"])
-        self.assertEqual(saved["config_version"], 3)
+        self.assertEqual(saved["config_version"], 4)
 
     def test_explicit_auto_enter_is_kept_in_current_version(self):
         """当前版本里用户主动打开的自动回车不再被迁移覆盖。"""
-        cfg, saved = self._load({"auto_enter": True, "config_version": 3})
+        cfg, saved = self._load({"auto_enter": True, "config_version": 4})
         self.assertTrue(cfg["auto_enter"])
         self.assertTrue(saved["auto_enter"])
+
+    def test_old_default_save_audio_migrates_off(self):
+        """旧配置里自动补的 save_audio=True 属于旧默认，升级后一次性改成关闭。"""
+        cfg, saved = self._load({"save_audio": True})
+        self.assertFalse(cfg["save_audio"])
+        self.assertFalse(saved["save_audio"])
+        self.assertEqual(saved["config_version"], 4)
+
+    def test_explicit_save_audio_is_kept_in_current_version(self):
+        """当前版本里用户主动开启的语音留存不再被迁移覆盖。"""
+        cfg, saved = self._load({"save_audio": True, "config_version": 4})
+        self.assertTrue(cfg["save_audio"])
+        self.assertTrue(saved["save_audio"])
+
+
+class SaveAudioDefaultTest(unittest.TestCase):
+    def test_new_install_has_save_audio_off(self):
+        """全新安装不写语音，用户需要时再在设置里打开。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            with patch("saymore.config.CONFIG_PATH", config_path):
+                cfg = load_config()
+            self.assertFalse(cfg["save_audio"])
+            self.assertFalse(json.loads(config_path.read_text(encoding="utf-8"))["save_audio"])
 
 
 if __name__ == "__main__":

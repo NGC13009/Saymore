@@ -11,7 +11,7 @@ import saymore.ui.style as ui_style
 from saymore.paths import CONFIG_PATH, _resolve
 
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 
 DEFAULT_CONFIG = {
     "config_version": CONFIG_VERSION,  # 配置结构版本；load_config 据此做一次性默认值迁移
@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "polish_quiet_seconds": 10.0,   # 兼容旧配置，已停用自动整理计时
     "polish_min_confidence": 0.6,   # 整理置信度低于此值：面板里该段标红提示用户复核，不丢弃/不阻断回填
     "panel_low_conf_rgb": ui_style.PANEL_LOW_CONF_RGB,  # 整理置信度偏低：红色
-    "save_audio": True,          # True=留存语音 wav+转写结果给端到端微调攒同分布数据
+    "save_audio": False,         # 默认关闭；True=留存语音 wav+转写结果给端到端微调攒同分布数据
     "panel": True,               # True=识别句先进右下角半透明玻璃面板缓冲，可语音纠正后再整理回填输入框
     # 磨砂面板外观：默认值统一取自 ui_style 主题，配置可覆盖
     "panel_tint": ui_style.PANEL_TINT,
@@ -107,6 +107,10 @@ def _migrate(cfg, on_disk):
     # 旧配置里仍是 True 的视为沿用旧默认，一次性关掉；需要回车可在设置里重新打开。
     if version < 3 and cfg.get("auto_enter") is True:
         cfg["auto_enter"] = False
+    # v4: 语音留存默认从开启改为关闭。该键此前未在设置界面暴露，旧配置里的 True
+    # 都是旧默认自动补的，一次性关掉；之后用户主动开启的值不受影响。
+    if version < 4 and cfg.get("save_audio") is True:
+        cfg["save_audio"] = False
     cfg["config_version"] = CONFIG_VERSION
 
 
