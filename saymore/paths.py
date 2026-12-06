@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""路径基座：项目根目录 + 配置文件位置 + 相对路径解析。
+r"""路径基座：项目根目录 + 配置文件位置 + 相对路径解析。
 
 开发态：PROJECT_ROOT = saymore/../ (仓库根)。
 打包态(PyInstaller onedir)：PROJECT_ROOT = Saymore.exe 所在目录,而不是 _internal/。

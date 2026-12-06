@@ -151,6 +151,16 @@ Saymore 是一款面向 Windows 的纯本地中文语音输入与口述整理软
 
 ---
 
+### 方式 A2:绿色版(免安装)
+
+到 [Releases](https://github.com/NGC13009/Saymore/releases) 下载 `Saymore-Portable-x.x.x.zip`,解压到任意**可写目录**(不要放 `C:\Program Files`),双击其中的 `Saymore.exe` 即用。不需要安装,也不会写入控制面板卸载项。
+
+首次启动同样会自动下载 ASR 模型;下载完成后程序自动重启。卸载时直接删除整个文件夹即可。配置和历史热词的位置与安装版一致(`config.json` 在程序目录,热词在 `%APPDATA%\Saymore`)。
+
+> 压缩包未内置模型,所以约 300-400 MB;解压后占用约 500 MB。若需要完全离线,可以自行把两个 gguf 放进 `models\Qwen3-ASR-1.7B-GGUF\`,或使用安装包版本。
+
+---
+
 ### 方式 B:从源码跑(开发者)
 
 **1. 装 Python 依赖**

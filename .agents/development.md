@@ -64,6 +64,18 @@ https://modelscope.cn/api/v1/models/frankzch/Qwen3-ASR-1.7B-GGUF/repo?Revision=m
 - `start.ps1` 在拉起新后端前会关掉遗留的主界面子进程并清理 `.ui_main.pid`；`stop.ps1` 也会把 `saymore.ui.main_window` 一并停掉。常驻窗口虽有后端 pid 监视会自动退出，但硬杀/崩溃场景可能留下隐藏进程，启动前清理一次最稳，也避免「重开 start 看起来像又自动弹了设置窗」。
 - 语音留存开关 `save_audio`（设置 → 通用设置 → 留存语音数据，**默认关闭**）：`transcribe()` 只有在开时才把 `(audio, sr, text, conf)` 攒进 `state["_seg_audio"]`，成功发送时 `flush_pending_audio()` 写 `logs/audio/YYYYMMDD/*.wav` + `asr_log.jsonl`；关闭后完全不落盘，也不建目录，已有旧文件不清理。约 1.9MB/分钟（16k/mono/16bit）。config_version 4 会把旧配置里自动补的 True 一次性迁成 False；用户在当前版本显式开启的值保留。别在别处绕过这个开关直接调 `audio_log.save()`。
 
+## 绿色版打包
+
+- 构建脚本 `build.ps1`、PyInstaller 配置 `saymore.spec`、入口 `run_saymore.py`、`requirements-runtime.txt` 都被 `.gitignore` 屏蔽（与 `installer/`、`BUILD.md` 一样只留本地）。需要重建时从历史提交 `777b3c1^` 取回，再按当前代码更新；不要假设公开仓库里有这些文件。
+- 本机验证可 `.\build.ps1 -UseDevVenv`：直接用 `.venv`（已含运行时依赖）打包，省去新建 `.venv-build`。干净环境则不加参数，脚本会装 `requirements-runtime.txt`。
+- PyInstaller 一律 **onedir**，不要改 onefile：程序资源约 520 MB，onefile 每次启动都解压到临时目录，启动慢且更容易被杀软拦。
+- `saymore.spec` 里 uiautomation 的 `bin\*.dll` 必须用 `collect_data_files("uiautomation", includes=["bin/*.dll"])` 显式收。PyInstaller 会警告 “UIAutomationClient_VC140_X64.dll required via ctypes not found”，因为它是按 `__file__/bin` 运行时加载的，不看 ctypes 搜索路径；只要文件进了 `_internal/uiautomation/bin/` 就能用。`test` 启动日志里出现 `[screen_ctx] 屏幕切词完成` 即说明 UIAutomation 正常。
+- 用户可见资源（`llama-cpp/`、`polish_lora/`、`silero_vad.onnx`、`saymore.ico`、`terms.txt`）由 `build.ps1` 复制到 `Saymore.exe` 同级，不要塞进 `_internal`；`saymore/paths.py` 的打包态 `PROJECT_ROOT` 就是 exe 目录。
+- 精简绿色版默认不带 `models/`：首启走 `runtime_check` → `downloader` 自动下载 1.5 GB 模型。`-IncludeModels` 可打完整离线版。验证完整链路时不要真复制模型，用 `New-Item -ItemType HardLink` 把 `models/` 两个 gguf 硬链接进 `dist\Saymore\models\...`，测完删掉链接即可；日志出现 `llama-server 就绪` 即通过。
+- `build.ps1` 含中文，必须保存为 **UTF-8 with BOM**；Windows PowerShell 5.1 会把无 BOM 的 UTF-8 当 ANSI 读，直接语法报错。用 `pwsh` 跑也一样要 BOM 才稳。
+- 压缩优先用 `7z a -tzip`（本机 `C:\Program Files\7-Zip\7z.exe`），没有则回退 `tar.exe -a -c -f`。产物在 `dist/Saymore-Portable-<版本>.zip`，同时写 `.sha256.txt`。当前 1.2.2 精简版约 520 MB 目录 / 264 MB zip。
+- 发布前检查 zip 里没有 `config.json`、`logs/`、`.webview2/`、`models/*.part`、`typed_history`、`hotwords.*`；`build.ps1` 会在复制资源后清理这些，但换打包方式时要自己确认。
+
 ## 已知待确认项
 
 - `saymore/polish/local.py` 的 `_PROMPT_FILES` 指向 `polish_lora/deep_prompt.txt`，但仓库未跟踪该文件；选择「深度整理」时会回退到 `basic_prompt.txt`。改动深度整理相关功能前先确认这是否为预期。
