@@ -558,7 +558,8 @@ def main():
 
     send_words = set(cfg.get("send_words", []))
     auto_enter = cfg.get("auto_enter", False)
-    auto_polish = bool(cfg.get("auto_polish", True))  # 自动发送前是否先整理；与 local_polish（模型开关）独立
+    auto_polish = bool(cfg.get("auto_polish", True))  # 发送前是否先整理；与 local_polish（模型开关）独立
+    auto_send = bool(cfg.get("auto_send", True))  # 松开按键后是否自动发送到光标；关闭则只攒在面板，等发送指令词/按钮
     confirm_words = set(cfg.get("confirm_words", []))
     undo_words = set(cfg.get("undo_words", []))
     clear_words = set(cfg.get("clear_words", []))
@@ -820,7 +821,10 @@ def main():
 
     def auto_send_after_utterance():
         """一轮按住说话转写完成：本轮有新文字就自动整理/原文发送到光标处。
-        用序列号而不是看面板是否非空：空按、命令清空、发送失败后都不会重复发旧缓存。"""
+        用序列号而不是看面板是否非空：空按、命令清空、发送失败后都不会重复发旧缓存。
+        auto_send 关闭时不发送，文字留在面板，等发送指令词或标题栏按钮手动触发。"""
+        if not auto_send:
+            return
         serial = state.get("text_serial", 0)
         if serial <= state.get("auto_send_serial", 0):
             return

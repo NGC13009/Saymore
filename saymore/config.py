@@ -38,7 +38,8 @@ DEFAULT_CONFIG = {
     "paste": True,               # True=自动粘贴; False=仅复制到剪贴板
     "simplified": True,          # True=用 OpenCC 把繁体统一转成简体
     "local_polish": True,        # True=允许使用本地整理模型（手动整理也依赖它）：走 llama-server+整理 LoRA
-    "auto_polish": True,         # True=每次语音输入完成后先按 polish_mode 整理再自动发送；False=直接发送识别原文，手动整理仍可用
+    "auto_polish": True,         # True=每次发送前先按 polish_mode 整理；False=直接发送识别原文，手动整理仍可用
+    "auto_send": True,           # True=松开按键说完后自动发送到光标处；False=只攒在面板，等发送指令词/标题栏按钮
     "polish_mode": "小范围整理",  # 默认整理模式：小范围整理/深度整理/邮件整理/00后整理
     "polish_quiet_seconds": 10.0,   # 兼容旧配置，已停用自动整理计时
     "polish_min_confidence": 0.6,   # 整理置信度低于此值：面板里该段标红提示用户复核，不丢弃/不阻断回填

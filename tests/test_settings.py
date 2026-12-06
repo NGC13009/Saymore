@@ -48,5 +48,30 @@ class SaveAudioToggleTest(unittest.TestCase):
             self.assertTrue(json.loads(config_path.read_text(encoding="utf-8"))["save_audio"])
 
 
+class AutoSendToggleTest(unittest.TestCase):
+    def test_default_is_on(self):
+        """默认松手自动发送到光标，保持按住说话的自动化体验。"""
+        self.assertTrue(DEFAULT_CONFIG["auto_send"])
+
+    def test_exposed_as_bool_reflecting_config(self):
+        """设置界面必须渲染出自动发送开关，且值来自 config。"""
+        for value in (True, False):
+            field = _field({"auto_send": value}, "auto_send")
+            self.assertIsNotNone(field)
+            self.assertEqual(field["type"], "bool")
+            self.assertEqual(field["value"], value)
+
+    def test_save_persists_toggle(self):
+        """关掉后写回 config.json，其他键原样保留。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(json.dumps({"ptt_key": "f8", "auto_send": True}),
+                                   encoding="utf-8")
+            settings.save(config_path, {"auto_send": False})
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertFalse(saved["auto_send"])
+            self.assertEqual(saved["ptt_key"], "f8")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -122,5 +122,30 @@ class SaveAudioDefaultTest(unittest.TestCase):
             self.assertFalse(json.loads(config_path.read_text(encoding="utf-8"))["save_audio"])
 
 
+class AutoSendDefaultTest(unittest.TestCase):
+    def test_old_config_missing_auto_send_gets_default_on(self):
+        """老配置没有 auto_send 时按默认开启补齐，升级前后行为一致。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(
+                json.dumps({"ptt_key": "caps lock", "config_version": 4}),
+                encoding="utf-8",
+            )
+            with patch("saymore.config.CONFIG_PATH", config_path):
+                cfg = load_config()
+            self.assertTrue(cfg["auto_send"])
+            self.assertTrue(json.loads(config_path.read_text(encoding="utf-8"))["auto_send"])
+
+    def test_explicit_auto_send_off_is_kept(self):
+        """用户主动关掉自动发送后，重新加载仍保持关闭。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(json.dumps({"auto_send": False}), encoding="utf-8")
+            with patch("saymore.config.CONFIG_PATH", config_path):
+                cfg = load_config()
+            self.assertFalse(cfg["auto_send"])
+            self.assertFalse(json.loads(config_path.read_text(encoding="utf-8"))["auto_send"])
+
+
 if __name__ == "__main__":
     unittest.main()
