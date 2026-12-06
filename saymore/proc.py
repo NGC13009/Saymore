@@ -54,15 +54,20 @@ def spawn_backend() -> None:
 
 
 def spawn_ui_main(config_path, history_dir, reminders_log,
-                  import_trigger, restart_trigger, tab: str = "settings") -> None:
+                  import_trigger, restart_trigger, tab: str = "settings",
+                  backend_pid: int = 0, hidden: bool = False) -> None:
     """拉起主界面 GUI 子进程。
+
+    backend_pid 让 UI 进程监视后端：后端退出/重启/更新时自动收掉常驻窗口。
+    hidden=True 用于启动预热：只建隐藏窗口并加载占位页，等真正的显示请求再露脸。
 
     打包: `Saymore.exe __ui-main <args...>`,run_saymore.py 分派到
           `saymore.ui.main_window._run_gui()`
     开发: `python -m saymore.ui.main_window <args...>`
     """
     args = [str(config_path), str(history_dir), str(reminders_log),
-            str(import_trigger), str(restart_trigger), tab]
+            str(import_trigger), str(restart_trigger), tab,
+            str(int(backend_pid or 0)), "1" if hidden else "0"]
     if IS_FROZEN:
         cmd = [sys.executable, UI_MAIN_CMD, *args]
     else:

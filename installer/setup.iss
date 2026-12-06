@@ -9,7 +9,6 @@
 ;   terms.txt             ← 术语表(用户可编辑,卸载不删)
 ;   历史切词/口述记录    ← 保存在 %APPDATA%\Saymore，不随卸载删除
 ;   silero_vad.onnx       ← VAD
-;   kws-model\            ← 唤醒模型
 ;   polish_lora\          ← 整理 LoRA
 ;   llama-cpp\            ← 推理引擎
 ;   models\               ← 首启后台下载的 ASR gguf(约 1.5GB)——卸载删
@@ -72,8 +71,6 @@ Source: "{#RepoRoot}\silero_vad.onnx"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\saymore.ico";     DestDir: "{app}"; Flags: ignoreversion
 
 ; 大件目录:整目录搬,排掉 dev-only 副产物
-; keywords.txt 必须保留(唤醒兜底,click 未装/写盘失败时靠它);keywords_raw.txt 一起留,无害
-Source: "{#RepoRoot}\kws-model\*";   DestDir: "{app}\kws-model";   Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "test_wavs\*,*.bak"
 Source: "{#RepoRoot}\polish_lora\*"; DestDir: "{app}\polish_lora"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.bak"
 Source: "{#RepoRoot}\llama-cpp\*";   DestDir: "{app}\llama-cpp";   Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -98,7 +95,7 @@ Filename: "{app}\{#AppExeName}"; Description: "立即启动 {#AppName}"; Flags: 
 Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: WizardSilent
 
 [UninstallDelete]
-; 卸载删下载的模型 + 日志 + 运行时生成的 keywords 缓存；保留 config.json / terms.txt。
+; 卸载删下载的模型 + 日志；保留 config.json / terms.txt。
 ; hotwords.json / hotwords.txt / typed_history 在 %APPDATA%\Saymore，不受本节影响。
 ; 之后 {app}\ 若空,Inno 会自动清掉(需 [Setup] 里没设 UsePreviousAppDir=no 之类;默认行为即可)。
 Type: filesandordirs; Name: "{app}\models"
@@ -108,8 +105,6 @@ Type: filesandordirs; Name: "{app}\comtypes_cache"
 ; 运行时刮痕文件(.launch_count / .ready / .*trigger / .download_*.json 等)
 ; 一并清掉,重装才能重置"首启弹窗"计数
 Type: files;          Name: "{app}\.*"
-Type: files;          Name: "{app}\kws-model\keywords.txt"
-Type: files;          Name: "{app}\kws-model\keywords_raw.txt"
 ; 强删整个 _internal:里头会有运行时新增的东西(comtypes.gen SAPI 存根、
 ; __pycache__、rapidocr/sherpa 首启生成的 cache),Inno 没登记就不会自动清,
 ; 目录卡着不空、无法整体删掉。这里一并端掉。

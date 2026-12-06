@@ -1,4 +1,4 @@
-"""Saymore 主程序 —— 常驻后台，说出唤醒词后边说边转写并输入到当前焦点窗口，静默自动休眠。
+"""Saymore 主程序 —— 常驻后台，按住快捷键期间录音，松开后转写并输入到当前焦点窗口。
 
 引擎: Qwen3-ASR (本地, llama.cpp/Vulkan, 见 saymore/asr/llamacpp.py)
 输出: 转写文本经剪贴板 + Ctrl+V 粘贴到光标处（对中文/Unicode 最可靠）
@@ -35,7 +35,6 @@ _boot_marker("main.py module loaded")
 import json
 import os
 import queue
-import random
 import re
 import signal
 import sys
@@ -51,11 +50,9 @@ try:
 except ImportError:
     opencc = None
 
-import saymore.tts as tts
 import saymore.ui.panel as panel
 import saymore.ui.style as ui_style
-from saymore.config import (DEFAULT_CONFIG, SENTENCE_END, JA_KO_RE,
-                             load_config)
+from saymore.config import SENTENCE_END, JA_KO_RE, load_config
 from saymore.paths import CONFIG_PATH, _resolve
 from saymore import runtime_check
 from saymore.hotwords.learn import HotWords
@@ -63,53 +60,34 @@ from saymore.hotwords.screen import ScreenContext, assemble_context, make_llm_ex
 from saymore.reminder.mode import ReminderMode
 from saymore.win.focus import output_text, focus_window, click_permission_button
 from saymore.ui.overlay import run_overlay
-from saymore.audio.capture import Recorder, build_vad, build_keyword_spotter
+from saymore.audio.capture import Recorder, build_vad
+from saymore.win.ptt import PushToTalk, validate_key
+from saymore.win.ui_window import pid_path, read_pid
 
-
-# 提醒模式下每收一句的简短人声应答（轮换，听着自然），替代听写模式的猫叫
-_REMINDER_CUES = ["嗯", "好的", "嗯哼", "好"]
 
 
 def _close_main_window():
     """重启前把主窗口子进程一并关掉——它是 subprocess.Popen 出来的独立进程，
-    不会跟着本进程退。找 "Saymore" 顶层窗口 → 定位 PID → TerminateProcess。
+    不会跟着本进程退。按 UI 进程登记的 pid 定位，不能按窗口标题（外部同名窗口会被误杀）。
     找不到就静默跳过（本来就没开）。仅 Windows。"""
     if os.name != "nt":
         return
+    pid = read_pid(CONFIG_PATH)
+    if not pid:
+        return
     try:
         import ctypes
-        from ctypes import wintypes
-        u = ctypes.windll.user32
         k = ctypes.windll.kernel32
-        hwnd = u.FindWindowW(None, "Saymore")
-        if not hwnd:
-            return
-        pid = wintypes.DWORD()
-        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if not pid.value:
-            return
         PROCESS_TERMINATE = 0x0001
-        h = k.OpenProcess(PROCESS_TERMINATE, False, pid.value)
+        h = k.OpenProcess(PROCESS_TERMINATE, False, pid)
         if h:
-            k.TerminateProcess(h, 0)
+            ended = k.TerminateProcess(h, 0)
             k.CloseHandle(h)
-            print("[info] 已关闭主窗口子进程（重启前）")
+            if ended:
+                pid_path(CONFIG_PATH).unlink(missing_ok=True)
+                print("[info] 已关闭主窗口子进程（重启前）")
     except Exception as e:  # noqa: BLE001 兜底：关不掉不该拖累重启
         print(f"[warn] 关闭主窗口失败：{e}")
-
-# 首次唤醒的应答（轮换，别每次都一样）
-_WAKE_CUES = ["我来了", "我在"]
-# 冷启动唤醒（llama-server 没在跑，得现拉起来加载模型）时改播这句：不少人以为唤醒了就能说，
-# 结果这几秒说的全被丢弃。用语音明确让他们等圆环上的倒计时走完。热唤醒仍只播上面的短应答。
-_COLD_WAKE_CUE = "正在启动中，加载模型大概需要几秒钟的时间。请在倒计时结束后开始说话。"
-# 这句用原速 = 7.8s，在圆环那个 10s 倒计时归零前说完还留两秒余量。
-# 再放慢能贴满倒计时，但听着拖沓，不值当（短应答另用默认 1.4 倍速，要的是干脆）。
-_COLD_CUE_TEMPO = 1.0
-# 听写模式下识别到命令词（发送/输入/回退等）的简短应答（轮换）
-_CMD_ACK_CUES = ["好的", "收到"]
-# 每识别出一句普通听写句的即时应答（随机选一个，短，别等整理好——整理太慢）
-_HEAR_CUES = ["嗯", "好"]
-
 
 _BACKEND_LOCK = None  # 单例互斥量句柄,进程生命周期内必须挂着不释放
 
@@ -144,20 +122,44 @@ def main():
     ready_marker = CONFIG_PATH.parent / ".ready"  # 存在=后台已在监听；悬浮窗/主界面靠它判断是否还在初始化
     ready_marker.unlink(missing_ok=True)
 
-    # 头两次启动自动弹主窗:第 1 次(装完)引导用户;第 2 次是"下载完模型后自我重启"
-    # 那一趟(见后面 restart_trigger),第 1 次的窗口会随着下载完自动关掉,得再弹一次
-    # 让用户知道已就绪。之后就不再自动弹,由用户主动从托盘/圆环唤起。
+    # 首次启动(装完)自动弹主窗引导用户；之后只在「下载完模型自我重启」那一趟再弹一次，
+    # 让用户知道已经就绪。这里只给首次启动开门，重启那一趟用一次性标记
+    # .open_main_after_restart（由下载完成线程写），不再靠启动次数猜——否则用户正常
+    # 重启两次会莫名其妙连续弹设置窗。
     launch_marker = CONFIG_PATH.parent / ".launch_count"
     try:
         _launch_n = int(launch_marker.read_text(encoding="utf-8").strip() or "0")
     except (OSError, ValueError):
         _launch_n = 0
-    first_run = _launch_n < 2
+    first_run = _launch_n == 0
     try:
         launch_marker.write_text(str(_launch_n + 1), encoding="utf-8")
     except OSError as e:
         print(f"[warn] 写 .launch_count 失败(不影响运行): {e}")
+    open_after_restart = CONFIG_PATH.parent / ".open_main_after_restart"
+    open_on_start = first_run
+    if open_after_restart.exists():
+        open_after_restart.unlink(missing_ok=True)
+        open_on_start = True
     cfg = load_config()
+
+    # 按住说话参数：按键写错时退回 caps lock，避免整个后端起不来。
+    ptt_key = str(cfg.get("ptt_key") or "caps lock").strip()
+    try:
+        ptt_hold = max(0.0, float(cfg.get("ptt_hold_seconds", 0.3)))
+    except (TypeError, ValueError):
+        ptt_hold = 0.3
+    try:
+        ptt_key = validate_key(ptt_key)
+    except ValueError as e:
+        print(f"[warn] 按住说话按键配置无效（{e}），改用 caps lock")
+        ptt_key, ptt_hold = "caps lock", 0.3
+
+    # 悬浮窗延迟：录音开始后等麦克风真正采集再露脸，避免用户照提示抢先开口漏掉首字。
+    try:
+        overlay_delay = max(0.0, float(cfg.get("overlay_delay_seconds", 0.3)))
+    except (TypeError, ValueError):
+        overlay_delay = 0.3
 
     # 首启探测计算设备:装完第一次(device 还是默认的 auto)自动判断有没有 ≥4GB 独显,
     # 定成 GPU(cuda)或 CPU 写回 config——让设置界面如实显示已选项(下拉只有 GPU/CPU,
@@ -182,16 +184,18 @@ def main():
         print(f"[warn] 运行环境未就绪，缺失: "
               f"{[m['label'] for m in runtime['missing']]}")
 
-    # 尽早建 state 并拉起悬浮圆环（独立线程）：不等模型/引擎/KWS 都初始化完才有画面——用户这时
-    # 说唤醒词还没反应，圆环上会显示"正在初始化"，别让人以为程序卡死了。悬浮窗只靠 state 字典
-    # 跟后面的初始化/识别逻辑通信，见 overlay.py。
-    state = {"mode": "sleep", "status": "idle", "quit": False,
-             "last_activity": 0.0, "sleep_since": time.time(),
-             "sleep_after": cfg["sleep_after_seconds"],
+    # 尽早建 state 并拉起悬浮圆环（独立线程）：不等模型/引擎初始化完才有画面。
+    # 悬浮窗只靠 state 字典跟后面的初始化/识别逻辑通信，见 overlay.py。
+    state = {"mode": "awake", "status": "idle", "quit": False,
+             "last_activity": time.time(),
+             "text_serial": 0,  # 每向面板加入一句识别原文 +1，供自动发送判断本轮是否有新内容
+             "auto_send_serial": 0,  # 已处理过的自动发送批次，空按/发送失败后不会重复发旧缓存
              "nod_until": 0.0,  # 执行命令后让猫点头到此时刻
              "tok_in": 0, "tok_out": 0, "tok_time": 0.0,  # 最近一轮提醒 token 用量+时刻，悬浮窗飘字 10s 后淡出
              "levels": [],  # 最近若干帧麦克风音量(RMS)，供说话检测（猫左右张望）
-             "backend_ready": False,  # 语音后台是否已开始监听（见下方 recorder.start()）；悬浮窗据此显示"正在初始化"
+             "recording": False,  # 当前是否处于按住录音中（麦克风只在此时打开）
+             "overlay_show_at": 0.0,  # 悬浮窗最早可显示的时刻；录音开始时设为 now+延迟
+             "backend_ready": False,  # 语音后台是否已就绪；悬浮窗据此显示"正在初始化"
              "runtime": runtime,  # 运行环境自检结果：{ready, missing, present}；未就绪时 overlay/panel 显示红色警告并锁输入
              "history_file": _resolve("typed_history"),  # 主界面「历史记录·语音输入」（按天分文件的目录）
              "reminders_log": str(Path(_resolve(cfg["reminders_file"])).with_name("reminders_log.jsonl")),
@@ -200,6 +204,8 @@ def main():
              "overlay_offset": cfg.get("overlay_offset"),  # 距工作区右下角距离；跨分辨率保持相对位置
              "capsule_offset": cfg.get("capsule_offset"),
              "overlay_size": cfg.get("overlay_size_px", 48),  # 标准逻辑直径；overlay 按显示器 DPI 换算
+             "overlay_always_visible": bool(cfg.get("overlay_always_visible", False)),  # False=仅输入过程中显示
+             "main_open": False,  # 主界面子进程是否开着；悬浮窗据此在设置页打开时显示
              "glass_cfg": {  # 玻璃面板外观参数传给 run_overlay（overlay 只依赖 state，不碰 cfg）
                  "tint": cfg.get("panel_tint", ui_style.PANEL_TINT),
                  "text_rgb": cfg.get("panel_text_rgb", ui_style.PANEL_TEXT_RGB),
@@ -214,9 +220,9 @@ def main():
     # 内部注册（那会抛 ValueError: signal only works in main thread，且线程崩了没人看得见——
     # pythonw 无控制台，整个悬浮窗/托盘就悄无声息地没起来）。
     signal.signal(signal.SIGINT, lambda *_: state.__setitem__("quit", True))
+    keyboard.add_hotkey("ctrl+shift+q", lambda: state.__setitem__("quit", True))
     overlay_thread = None
     if cfg.get("overlay", True):
-        keyboard.add_hotkey("ctrl+shift+q", lambda: state.__setitem__("quit", True))
         overlay_thread = threading.Thread(target=run_overlay, args=(state,), daemon=True)
         overlay_thread.start()
 
@@ -229,24 +235,36 @@ def main():
     from saymore import updater
     updater.start(state, _close_main_window, _show_main_for_update)
 
-    if first_run:  # 装完第一次打开：自动拉起主界面，别让用户对着空桌面找不到入口
-        print("[info] 首次启动，自动打开主界面。")
+    def _prewarm_main_window():
+        """后端就绪后延迟预热隐藏主界面：开机后第一次点托盘也免 WebView2 冷启动。
+        延迟几秒避开模型加载/首次下载的启动高峰；预热进程会跟随后端一起退出。"""
+        if not (cfg.get("main_window_prewarm", True) and cfg.get("main_window_warm", True)):
+            return
+        time.sleep(6.0)
+        if state["quit"]:
+            return
+        import saymore.ui.main_window as main_window
+        main_window.prewarm(CONFIG_PATH, state["history_file"], state["reminders_log"],
+                            state["import_trigger"], state["restart_trigger"])
+    threading.Thread(target=_prewarm_main_window, daemon=True).start()
+
+    if open_on_start:  # 装完第一次 / 下载完模型重启那一趟：自动拉起主界面，别让用户找不到入口
+        print("[info] 自动打开主界面。")
         import saymore.ui.main_window as main_window
         # 首启若运行环境未就绪，直接落到运行环境 tab；否则默认设置 tab
         _tab = "runtime" if not runtime["ready"] else "settings"
         main_window.show(CONFIG_PATH, state["history_file"], state["reminders_log"],
                          state["import_trigger"], state["restart_trigger"], tab=_tab)
 
-    # 运行环境未就绪：静默后台下载 + KWS 允许唤醒（唤醒后面板显示下载进度让用户知情），
-    # 但不起 llama-server / worker —— 没模型就没转写。用户说唤醒词后 15s 自动回休眠让圆环
-    # 消失（下载中反正没啥可做）。下载全成功即写 restart_trigger 自我重启换新进程干净起后端。
+    # 运行环境未就绪：静默后台下载，面板显示进度让用户知情，但不起 llama-server / worker
+    # ——没模型就没法转写。下载全成功即写 restart_trigger 自我重启换新进程干净起后端。
     if not runtime["ready"]:
         from saymore import downloader
         network_missing = [m for m in runtime["missing"] if m.get("network")]
         # 内置项缺失（安装包被破坏）—— 无法自愈，拉主界面让用户重装
         if any(not m.get("network") for m in runtime["missing"]) or not network_missing:
             print(f"[warn] 有安装包内置组件缺失，需重装：{[m['label'] for m in runtime['missing'] if not m.get('network')]}")
-            if not first_run:
+            if not open_on_start:
                 import saymore.ui.main_window as main_window
                 main_window.show(CONFIG_PATH, state["history_file"], state["reminders_log"],
                                  state["import_trigger"], state["restart_trigger"], tab="runtime")
@@ -258,69 +276,6 @@ def main():
                 continue
             downloader.start(item["key"], urls, Path(item["path"]))
             print(f"[info] 已启动后台下载：{item['label']}")
-
-        # ── KWS + 麦克风：允许唤醒，唤醒后仅显示下载进度，不转写 ───────────────
-        wake_words_dl = [w for w in cfg.get("wake_words", []) if w.strip()]
-        spotter_dl = build_keyword_spotter(cfg, wake_words_dl) if wake_words_dl else None
-        kws_stream_dl = spotter_dl.create_stream() if spotter_dl is not None else None
-        kws_queue_dl = queue.Queue() if kws_stream_dl is not None else None
-
-        def on_block_dl(block):
-            """PortAudio 回调，只在待唤醒态入 KWS 队列；已唤醒态什么都不做（也不识别）。"""
-            lv = state["levels"]
-            lv.append(float(np.sqrt(np.mean(block ** 2))))
-            if len(lv) > 40:
-                del lv[:-40]
-            if kws_queue_dl is not None and state["mode"] == "sleep":
-                kws_queue_dl.put(block)
-
-        def kws_worker_dl():
-            while not state["quit"]:
-                try:
-                    block = kws_queue_dl.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                if state["mode"] != "sleep":
-                    continue
-                kws_stream_dl.accept_waveform(cfg["sample_rate"], block)
-                while spotter_dl.is_ready(kws_stream_dl):
-                    spotter_dl.decode_stream(kws_stream_dl)
-                hit = spotter_dl.get_result(kws_stream_dl)
-                if hit:
-                    spotter_dl.reset_stream(kws_stream_dl)
-                    state["mode"] = "awake"
-                    state["status"] = "awake"
-                    state["last_activity"] = time.time()
-                    print("✓ 唤醒（下载中，仅显示进度，不转写）")
-
-        def _dl_idle_watcher():
-            """下载中的休眠倒计时：距上次活动超过 sleep_after_seconds 就回休眠，
-            与就绪态一致（默认 300s，走 cfg["sleep_after_seconds"]）。"""
-            limit = cfg.get("sleep_after_seconds", 300)
-            while not state["quit"]:
-                time.sleep(1)
-                if state["mode"] != "awake":
-                    continue
-                if time.time() - state.get("last_activity", 0) > limit:
-                    state["mode"] = "sleep"
-                    state["status"] = "idle"
-        threading.Thread(target=_dl_idle_watcher, daemon=True).start()
-
-        recorder_dl = None
-        if kws_queue_dl is not None:
-            recorder_dl = Recorder(
-                cfg["sample_rate"],
-                on_segment=lambda seg: None,   # 下载中不收集语音段（不识别）
-                silence_rms=cfg["silence_rms"],
-                silence_seconds=cfg["silence_seconds"],
-                min_segment_seconds=cfg["min_segment_seconds"],
-                max_segment_seconds=cfg.get("max_segment_seconds", 15.0),
-                on_block=on_block_dl,
-                vad=build_vad(cfg),
-                device=cfg.get("input_device") or None,
-            )
-            threading.Thread(target=kws_worker_dl, daemon=True).start()
-            recorder_dl.start()  # 进程退出走消息循环终止 → daemon 线程随退，无需手动 stop
 
         # ── 与主窗口子进程的文件 IPC ───────────────────────────
         # 主窗口是独立子进程，看不到本进程的 downloader._TASKS。用两个文件传状态：
@@ -373,6 +328,8 @@ def main():
                 # 有任一项没成功（还在跑/失败/取消）就继续等；用户可从主界面手动重试失败项
                 if all(progress.get(k, {}).get("state") == "done" for k in keys):
                     print("[info] 所有模型下载完成，重启接班…")
+                    # 一次性标记：重启后的新进程据此自动弹一次主界面，告诉用户已就绪
+                    open_after_restart.write_text("1", encoding="utf-8")
                     Path(state["restart_trigger"]).write_text("1", encoding="utf-8")
                     return
         threading.Thread(target=_auto_restart_when_ready, daemon=True).start()
@@ -445,13 +402,30 @@ def main():
             print(f"llama-server 就绪 ({time.time()-_t:.1f}s)。")
         state["asr_loaded"] = True
         return llama_asr
-    def unload_model():
-        if llama_asr.alive():  # 按"是否活着"判,复用来的 server(proc=None)休眠也要放显存
-            llama_asr.stop()
-            print("🗑 长时间休眠，已停 llama-server 释放显存。")
-        state["asr_loaded"] = False
 
-    warm_model = load_model
+    state["asr_loaded"] = False
+    _warm_lock = threading.Lock()
+
+    def warm_model_async():
+        """后台加载模型。启动时直接调；首次录音再调一次兜底（加载失败时重试）。
+        已加载或已有加载线程在跑则直接返回，避免重复拉起 llama-server。"""
+        with _warm_lock:
+            if state.get("asr_loaded") or state.get("warming"):
+                return
+            state["warming"] = True
+            state["warming_start"] = time.time()
+
+        def _run():
+            try:
+                load_model()
+            except Exception as e:  # noqa: BLE001 加载失败不拖垮后端，首次录音还会重试
+                state["warn"] = (f"模型加载失败：{e}", time.time() + 30)
+                print(f"[error] 模型加载失败：{e}")
+            finally:
+                state["warming"] = False
+        threading.Thread(target=_run, daemon=True, name="saymore-model-warmup").start()
+
+    warm_model_async()  # 启动后立即后台加载，不等第一次说话
 
     converter = None
     if cfg["simplified"]:
@@ -460,8 +434,8 @@ def main():
         else:
             print("[warn] 未安装 opencc，无法转简体（pip install opencc）")
 
-    # 热词自学习：真正发送时记最终文本，进休眠后、卸模型前走本地 llama-server(extract 人格)切词；
-    # 记录最近出现时间和累计次数，双榜名次融合写 hotwords.txt。单轮字数封顶 1500、超时 30s(休眠时不抢识别)。
+    # 热词自学习：真正发送时记最终文本，空闲且没在录音时走本地 llama-server(extract 人格)切词；
+    # 记录最近出现时间和累计次数，双榜名次融合写 hotwords.txt。单轮字数封顶 1500、超时 8s。
     # 缺 extract LoRA 就停用自学习并响亮告警：借整理人格切词只会吐空/乱词（08-09~09-22 曾因此静默失败 6 周）
     if "extract" not in _loras:
         print("[error] 未找到 polish_lora/extract-lora.gguf，热词自学习已停用（屏幕提词退回借整理人格）")
@@ -487,7 +461,7 @@ def main():
     # 屏幕词最常变，排最后，变了只重算它那一小段。
     command_words = [
         w for k in ("send_words", "confirm_words", "undo_words",
-                     "clear_words", "polish_words", "sleep_words", "quit_words",
+                     "clear_words", "polish_words", "quit_words",
                      "reminder_enter_words", "reminder_to_dictation_words")
         for w in cfg.get(k, [])]
     static_path = None
@@ -522,28 +496,14 @@ def main():
     if isinstance(language, str) and language.lower() in ("zh", "zh-cn", "chinese"):
         language = "Chinese"  # Qwen 用英文语言名，把常见的 zh 别名归一化
 
-    wake_words = [w for w in cfg.get("wake_words", []) if w.strip()]
-    spotter = build_keyword_spotter(cfg, wake_words) if wake_words else None
-    if spotter is None:
-        print("[warn] KWS 未就绪，无法语音唤醒；请检查 kws_model_dir / 安装 sherpa-onnx。")
-    print(f"待唤醒中…说出唤醒词之一即可开始：{wake_words}（听写时说「提醒/命令」进提醒模式）")
-    print(f"（唤醒后正常说话即转写输入；静默 {cfg['sleep_after_seconds']}s 后完整休眠。Ctrl+Shift+Q 退出）")
-
-    def _prewarm_wake_cue():
-        """开机后第一次唤醒的两件准备，都放后台（各要 1~2s，不能挡启动）：
-        ① 提示语缓存在 %TEMP%，重启就没了；冷启动那句最长、现合成要 ~2s，先合出来，
-           免得第一次唤醒干等着才出声、用户早开口了。
-        ② 探一次 llama-server：上一轮遗留的 server 会被复用，那种情况唤醒是秒开，
-           别误播"正在启动中"。之后这个旗标由 load/unload 自己维护，唤醒路径零成本。"""
-        tts.prefetch_cue(_COLD_WAKE_CUE, _COLD_CUE_TEMPO)
-        state["asr_loaded"] = llama_asr.alive()
-    threading.Thread(target=_prewarm_wake_cue, daemon=True).start()
+    print(f"按住 {ptt_key} 超过 {ptt_hold:g}s 开始录音，松开停止（听写时说「提醒/命令」进提醒模式）。")
+    print("空闲时不占用麦克风；Ctrl+Shift+Q 退出。")
 
     seg_queue = queue.Queue()
-    # 屏幕热词后台扫描：唤醒态 + 距上次说话空闲 >7s 才提词——正说话时不扫，免得提词请求
+    # 屏幕热词后台扫描：没在录音 + 距上次说话空闲 >7s 才提词——正说话/录音时不扫，免得提词请求
     # 和转写/整理抢 llama-server 单槽把转写拖慢；转写只读它的缓存，绝不主动进识别链路。
     # 门设 7s(>单次提词耗时)：让提词只在明确停顿后启动，几乎不会跑进下一句转写。
-    screen_ctx.start(lambda: state["mode"] != "sleep" and not state["quit"]
+    screen_ctx.start(lambda: not state["quit"] and not state.get("recording")
                      and time.time() - state["last_activity"] > 7)
 
     def transcribe(audio):
@@ -565,7 +525,7 @@ def main():
             audio = np.concatenate([pad, audio, pad])
         _t0 = time.perf_counter()
         try:
-            asr = load_model()  # 首次唤醒/卸载后重新唤醒时在此启动 llama-server
+            asr = load_model()  # 启动时已后台加载；若启动加载失败，这里同步重试一次
             text, conf = asr.transcribe(
                 audio, cfg["sample_rate"],
                 context=bias_ctx, language=language,
@@ -583,60 +543,39 @@ def main():
         if cfg.get("asr_zh_en_only", True) and JA_KO_RE.search(text):
             print(f"（疑似误识别为日/韩文，已丢弃：{text!r}）")
             return None
-        # 置信度太低=大概率听岔了：像人一样请对方重说，别把猜的字上屏。
-        # 催办监听态不播（那本来就只认应答词，噪音低置信是常态，播了反而吵）
+        # 置信度太低=大概率听岔了：请对方重说，别把猜的字上屏。
+        # 催办监听态不提示（那本来就只认应答词，噪音低置信是常态，提示了反而吵）
         if conf is not None and conf < cfg.get("asr_min_confidence", 0.6):
             print(f"（置信度 {conf:.3f} 低于阈值 {cfg.get('asr_min_confidence', 0.6)}，已丢弃：{text!r}）")
             if not reminder.nagging:
-                threading.Thread(target=tts.play_cue, args=("没听清，麻烦再说一遍。",), daemon=True).start()
+                state["warn"] = ("没听清，麻烦再说一遍。", time.time() + 5)
             return None
         if converter is not None:
             text = converter.convert(text)
         if cfg.get("save_audio", True):
-            state["_seg_audio"] = (audio, sr, text, conf)  # 先攒着，只有真正发送才落盘（见 flush_pending_audio）；说"输入"不算数，进休眠/回退则丢弃，不留噪音
+            state["_seg_audio"] = (audio, sr, text, conf)  # 先攒着，只有真正发送才落盘（见 flush_pending_audio）；没发送/回退则丢弃，不留噪音
         return text
 
     send_words = set(cfg.get("send_words", []))
     auto_enter = cfg.get("auto_enter", False)
+    auto_polish = bool(cfg.get("auto_polish", True))  # 自动发送前是否先整理；与 local_polish（模型开关）独立
     confirm_words = set(cfg.get("confirm_words", []))
     undo_words = set(cfg.get("undo_words", []))
     clear_words = set(cfg.get("clear_words", []))
-    polish_words = set(cfg.get("polish_words", [])) | {"整理"}
-    sleep_words = set(cfg.get("sleep_words", []))
+    polish_words = set(cfg.get("polish_words", []))
     quit_words = set(cfg.get("quit_words", []))
     reminder_enter_words = set(cfg.get("reminder_enter_words", []))
     # 提醒解析走本地 reminder 人格（挂在 llama_asr 上）；非 qwen_gguf 引擎无 llama_asr，传 None
     reminder = ReminderMode(cfg, _resolve, locals().get("llama_asr"))
     reminder.on_busy = lambda b: state.update(llm_busy=b)  # 解析期间悬浮窗显示"处理中"
+
+    def _show_reminder(text):
+        """提醒模式原本要朗读的内容改为显示在悬浮面板（程序已不再发任何语音）。"""
+        if text:
+            state["warn"] = (text, time.time() + 15)
+    reminder.on_say = _show_reminder
     focus_title = cfg.get("focus_window_title", "")
     focus_input = cfg.get("focus_input_name", "")
-
-    def enter_sleep(reason):
-        """进入完整休眠：回到待唤醒并卸载模型释放内存/显存。
-        面板里攒的缓存直接丢弃——用户没说"发送/输入"处理它，进休眠就当不要了，面板随之消失。"""
-        was_reminder = state["mode"] in ("reminder", "nag")
-        state["mode"] = "sleep"
-        state["status"] = "idle"
-        state["speaking"] = False  # 清残留，免得下次唤醒面板误显"正在说话"
-        state["sleep_since"] = time.time()
-        if state.get("panel") is not None:
-            state["panel"].clear()  # 丢弃没处理的缓存文字，面板空了会自动隐藏
-        state.pop("pending_audio", None)  # 音频留存与面板缓存同步丢弃：没真正发送就当噪音，不落盘
-        n_list = state.get("hist_audio_n")
-        if n_list:
-            n_list[:] = [0] * len(n_list)  # pending_audio 已清空，旧计数作废，防止唤醒后回退误删新音频
-        reminder.clear()  # 退出提醒模式即清空对话历史
-        state["rbuf"] = []  # 丢弃没攒完的散句，免得泄进下次对话
-        print(reason)
-        if was_reminder:
-            threading.Thread(target=tts.speak, args=("好的，退出提醒。",), daemon=True).start()
-        def _learn_then_unload():
-            # 热词学习只在休眠做：趁模型还没卸，把积压的发送历史切完再放显存；中途被唤醒就停且不卸
-            asleep = lambda: state["mode"] == "sleep" and not state["quit"]
-            hotwords.distill_all(asleep)
-            if asleep():
-                unload_model()
-        threading.Thread(target=_learn_then_unload, daemon=True).start()
 
     def confirm_quit():
         """弹出 确认/取消 对话框，确认后置 quit 让主循环退出。阻塞当前 worker 线程，无妨。"""
@@ -661,32 +600,24 @@ def main():
         for a, sr, t, c in pa:
             audio_log.save(a, sr, t, c)
 
-    def ack_cue():
-        """命令词识别后的简短语音应答（轮换，别每次都一样），让用户知道命令被听到了。"""
-        i = state.get("cmd_cue_i", 0)
-        state["cmd_cue_i"] = i + 1
-        threading.Thread(target=tts.play_cue, args=(_CMD_ACK_CUES[i % len(_CMD_ACK_CUES)],), daemon=True).start()
-
     def _send_buffer_impl():
         """语音命令与标题栏按钮共用发送流程，统一检查焦点、整理和记录。"""
         state["nod_until"] = time.time() + 0.9  # 执行命令：猫点头致意
         # 前置探测：前台窗口若找不到输入框（焦点在任务栏/桌面等），提示用户重定位，
         # 不动面板缓存——避免把文字粘到"无关焦点"造成静默丢失。
         if not focus_window(focus_title, focus_input):
-            warn_msg = "没找到输入框，请先将鼠标光标放置到输入框里，再说发送指令。"
+            warn_msg = "没找到输入框，请先把光标放进输入框后再说话。"
             state["warn"] = (warn_msg, time.time() + 15)  # 面板红字提示 15 秒后自动消失
-            if not reminder.nagging:
-                threading.Thread(target=tts.speak, args=(warn_msg,), daemon=True).start()
-            print("[info] 前台窗口未找到输入框，未发送；面板缓存保留，请点入输入框后重说「发送」")
+            print("[info] 前台窗口未找到输入框，未发送；面板缓存保留，请点入输入框后重试")
             return True
         state["warn"] = None  # 找到了输入框：清掉上次可能留下的红字警告
         sent = True
         if state.get("panel") is not None:
-            sent = state["panel"].flush_all()  # 先把面板里攒的话整理回填，再回车
+            sent = state["panel"].flush_all(polish=auto_polish)  # 按配置决定整理还是原文回填，再回车
         state["send_phase"] = "sending"
         if not sent:  # 整块置信度不足：扣下不发也不按回车，缓存原样留着，等下一轮/用户重说覆盖
             if not reminder.nagging:
-                threading.Thread(target=tts.play_cue, args=("这句没整理好，麻烦再说一遍。",), daemon=True).start()
+                state["warn"] = ("这句没整理好，麻烦再说一遍。", time.time() + 5)
             print("[info] 整理置信度不足，已扣下未发送")
             return True
         flush_pending_audio()
@@ -700,13 +631,12 @@ def main():
         if send_text:
             hotwords.record(send_text)
         print(f"[done] 发送（{'回车' if auto_enter else '不回车'}）")
-        ack_cue()
         return True
 
     def send_buffer():
         """语音和按钮发送时都锁定缓存窗，结束或失败后恢复操作。"""
         state["panel_sending"] = True
-        state["send_phase"] = "polishing"
+        state["send_phase"] = "polishing" if auto_polish else "sending"
         try:
             return _send_buffer_impl()
         finally:
@@ -720,18 +650,12 @@ def main():
         if cmd in confirm_words:
             state["nod_until"] = time.time() + 0.9
             click_permission_button(focus_title)  # 优先"总是允许"，否则"允许一次"
-            ack_cue()
             return True
         if cmd in polish_words:
             state["nod_until"] = time.time() + 0.9  # 执行命令：猫点头致意
             if state.get("panel") is not None:
                 state["panel"].trigger_polish_now()
                 print("[done] 语音命令：立即触发整理")
-            ack_cue()
-            return True
-        if cmd in sleep_words:
-            ack_cue()
-            enter_sleep("💤 语音命令：进入完整休眠并卸载模型，等待唤醒。")
             return True
         if cmd in quit_words:
             confirm_quit()
@@ -785,14 +709,14 @@ def main():
         min_confidence=cfg.get("polish_min_confidence", 0.6),
         polish_mode=cfg.get("polish_mode", "小范围整理"),
     )
-    state["panel"] = buffer  # 供悬浮窗渲染面板文字、enter_sleep 收尾
+    state["panel"] = buffer  # 供悬浮窗渲染面板文字
 
     def emit(text):
-        """唤醒状态下：整句是命令词则执行动作；否则替换后攒进面板缓冲（不立刻粘贴）。"""
+        """整句是命令词则执行动作；否则替换后攒进面板缓冲（不立刻粘贴）。"""
         cmd = text.strip().strip(SENTENCE_END + " ")
         if run_global_command(cmd):
             return
-        if cmd in reminder_enter_words:  # 听写模式下的一句命令词，切进提醒对话模式（不再是独立唤醒词）
+        if cmd in reminder_enter_words:  # 听写模式下的一句命令词，切进提醒对话模式
             state["mode"] = "reminder"
             state["last_activity"] = time.time()
             print("✓ 进入提醒模式…")
@@ -806,7 +730,6 @@ def main():
                     pa.pop()  # 音频缓存跟着弹一条，与面板缓冲对齐
                 state["_uncommit_audio_n"] = max(0, state.get("_uncommit_audio_n", 0) - 1)
                 print("[done] 回退：已删除面板里未回填的最后一句")
-                ack_cue()
                 return
             hist = state.setdefault("history", [])
             if hist:
@@ -821,7 +744,6 @@ def main():
                 for _ in range(len(last)):
                     keyboard.send("backspace")  # ponytail: 1 字符=1 退格，富文本/输入法候选态可能不准
                 print(f"[done] 回退，已删除上一句 {len(last)} 字（剩 {len(hist)} 句可回退）")
-                ack_cue()
             else:
                 print("[info] 无可回退的内容")
             return
@@ -834,15 +756,9 @@ def main():
                 n_list[:] = [0] * len(n_list)  # 对应计数作废，防止之后回退误删新音频
             state["_uncommit_audio_n"] = 0
             print("[done] 清空：面板缓存已重置")
-            ack_cue()
             return
-        buffer.add(text)  # 只攒识别原文；发送或主动说“整理”才整理
-        # 即时回应一声"嗯/好"，让用户知道这句已听到——不等后台整理（那要好几秒）。
-        # 但距上一声不够 hear_cue_min_gap 秒就跳过，免得说话密时反馈过密。
-        now = time.time()
-        if now - state.get("last_hear_cue", 0.0) >= cfg.get("hear_cue_min_gap", 3.0):
-            state["last_hear_cue"] = now
-            threading.Thread(target=tts.play_cue, args=(random.choice(_HEAR_CUES),), daemon=True).start()
+        buffer.add(text)  # 只攒识别原文；发送时按 auto_polish 决定是否整理
+        state["text_serial"] = state.get("text_serial", 0) + 1  # 标记本轮有新文字，供自动发送判断
         seg = state.pop("_seg_audio", None)  # 这句的音频跟着进待落盘缓存；命令词不走到这，不会被留存
         if seg:
             state.setdefault("pending_audio", []).append(seg)
@@ -851,73 +767,86 @@ def main():
     def handle_reminder_turn(text):
         """提醒模式下收一句：退出词即时响应，否则攒进缓冲、等停顿够久由 idle_watcher 合并送 LLM。"""
         cmd = text.strip().strip(SENTENCE_END + " ")
-        if reminder.is_to_dictation(cmd):  # 切回听写：模型不卸载、直接进听写态继续打字（区别于休眠）
+        if reminder.is_to_dictation(cmd):  # 切回听写：直接进听写态继续打字
             reminder.clear()
             state["mode"] = "awake"
             state["status"] = "awake"
             state["last_activity"] = time.time()
             print("✓ 语音命令：切回听写模式。")
-            threading.Thread(target=tts.speak, args=("好的，切回听写。",), daemon=True).start()
+            state["warn"] = ("好的，切回听写。", time.time() + 5)
             return
         if cmd in send_words:  # 提醒模式："发送"=立刻把已攒的话送 LLM，不等停顿超时
             flush_reminder_buffer()
-            return
-        if cmd in sleep_words:
-            enter_sleep("💤 语音命令：进入完整休眠并卸载模型，等待唤醒。")
             return
         if cmd in quit_words:
             confirm_quit()
             return
         if state.get("llm_busy"):
-            # 上一条还在调大模型：直接丢弃这句不入缓冲，只提醒用户稍候（4s 内只播一次，免得连说几句狂播）
+            # 上一条还在调大模型：直接丢弃这句不入缓冲，只提示用户稍候（4s 内只提示一次）
             now = time.time()
             if now - state.get("busy_ack_time", 0) > 4:
                 state["busy_ack_time"] = now
-                threading.Thread(target=tts.speak, args=("正在处理上一条，请稍等。",), daemon=True).start()
+                state["warn"] = ("正在处理上一条，请稍等。", time.time() + 5)
             return
         state.setdefault("rbuf", []).append(text)
-        # 提醒模式只用人声（不用猫叫）：收到一句先攒着，回个简短的"嗯/好的"应一声
-        i = state.get("cue_i", 0)
-        state["cue_i"] = i + 1
-        cue = _REMINDER_CUES[i % len(_REMINDER_CUES)]
-        threading.Thread(target=tts.play_cue, args=(cue,), daemon=True).start()
 
     def flush_reminder_buffer():
-        """停顿够久，把攒的散句拼成一整句送 LLM；先清空缓冲再调，免得播报那几秒新来的段被旧 turn 带走。"""
+        """停顿够久，把攒的散句拼成一整句送 LLM；先清空缓冲再调，免得处理那几秒新来的段被旧 turn 带走。"""
         buf = state.get("rbuf")
         if not buf:
             return
         state["rbuf"] = []
-        # 确认这一整轮说完、即将调大模型，才播一次即时反馈（一轮一次，不每句播）。
-        # 这句故意说长一点，用播报时间盖住后面调模型的停顿。
-        threading.Thread(target=tts.speak, args=("好的，收到了，正在处理中，请稍等一下。",), daemon=True).start()
         reminder.handle_turn("".join(buf))
-        state["last_activity"] = time.time()  # 静默超时从「答完」起算，不被慢 LLM/长播报吃掉
+        state["last_activity"] = time.time()  # 静默超时从「答完」起算，不被慢 LLM 吃掉
 
     def handle_nag_turn(text):
-        """催办监听态：只听"知道了"等应答词（或退出/休眠词）就停催办；其余全忽略，
-        这样麦克风录进的催办播报声、环境噪音都不会被打字或送 LLM。"""
+        """催办期间按住说话：只听"知道了"等应答词就停催办；其余全忽略，
+        这样麦克风录进的环境噪音不会被打字或送 LLM。"""
         cmd = text.strip().strip(SENTENCE_END + " ")
-        if reminder.is_ack(cmd) or cmd in sleep_words:
-            reminder.stop_nag()  # 回一声确认，并触发 on_nag_stop → 若是催办唤醒的则回休眠
+        if reminder.is_ack(cmd):
+            reminder.stop_nag()  # 回一声确认
 
     panel_send = object()
+    utterance_end = object()  # 一轮按住说话的结束标记，worker 转写完本轮全部分段后处理
 
     def request_panel_send():
         if not state.get("panel_sending"):
             state["panel_sending"] = True
-            state["send_phase"] = "polishing"
+            state["send_phase"] = "polishing" if auto_polish else "sending"
             state["last_activity"] = time.time()
             seg_queue.put(panel_send)  # 与语音按同一队列串行执行，不阻塞界面动画。
 
     state["send_panel"] = request_panel_send
 
+    def auto_send_after_utterance():
+        """一轮按住说话转写完成：本轮有新文字就自动整理/原文发送到光标处。
+        用序列号而不是看面板是否非空：空按、命令清空、发送失败后都不会重复发旧缓存。"""
+        serial = state.get("text_serial", 0)
+        if serial <= state.get("auto_send_serial", 0):
+            return
+        state["auto_send_serial"] = serial
+        pbuf = state.get("panel")
+        if (state["mode"] != "awake" or reminder.nagging
+                or state.get("panel_editing") or pbuf is None
+                or not pbuf.text.strip()):
+            return
+        try:
+            send_buffer()
+        except Exception as exc:  # noqa: BLE001 自动发送失败不能杀死 worker
+            print(f"[error] 自动发送失败：{exc}")
+            state["warn"] = ("自动发送失败，请检查输入框后重试。", time.time() + 15)
+
     def worker():
         while True:
             seg = seg_queue.get()
+            if seg is utterance_end:
+                auto_send_after_utterance()
+                state["status"] = "awake" if state.get("recording") else "idle"
+                state["last_activity"] = time.time()
+                continue
             if seg is panel_send:
                 try:
-                    if state["mode"] != "sleep" and state.get("panel") is not None and state["panel"].text.strip():
+                    if state.get("panel") is not None and state["panel"].text.strip():
                         send_buffer()
                 except Exception as exc:
                     print(f"[error] 标题栏发送失败：{exc}")
@@ -929,123 +858,54 @@ def main():
                 continue
             if seg is None:
                 return
-            if state["mode"] == "sleep" or state.get("panel_editing"):
-                continue  # 待唤醒交给 KWS（CPU）；面板编辑中不接受语音输入，这段识别结果直接丢弃
-            if state.get("warming"):
-                continue  # 引擎还在冷启动：这句直接丢弃不转写，避免首句卡很久才有反应
+            if state.get("panel_editing"):
+                continue  # 面板编辑中不接受语音输入，这段识别结果直接丢弃
             state["status"] = "transcribing"
             text = transcribe(seg)
             if text is not None:
                 if reminder.nagging:
-                    handle_nag_turn(text)  # 催办期间：只接"知道了"，其余（含被麦克风录进的播报声）一律忽略
+                    handle_nag_turn(text)  # 催办期间：只接"知道了"，其余（含环境噪音）一律忽略
                 elif state["mode"] == "reminder":
                     handle_reminder_turn(text)
                 else:
                     emit(text)
                 state["last_activity"] = time.time()
-            state["status"] = "awake" if state["mode"] in ("awake", "reminder", "nag") else "idle"
+            state["status"] = "awake" if state.get("recording") else "idle"
 
     def idle_watcher():
-        """唤醒后静默超过 sleep_after_seconds（默认 5 分钟）即进入完整休眠：
-        回到待唤醒并卸载模型释放内存/显存。下次唤醒重新加载（慢几秒）。"""
+        """空闲期维护：合并提醒散句、回落悬浮窗状态、补做热词学习。
+
+        不再自动休眠或卸载模型：麦克风只在按住说话期间打开，空闲时应用只是常驻。"""
         while not state["quit"]:
-            time.sleep(1)
-            # 提醒模式：从「话音落」(last_seg_time，切句时刻)算停顿，超阈值就合并送 LLM。
-            # 要求没在说话(speaking)、队列空、且当前没段在识别(status≠transcribing)——
-            # 即「已说的都识别完了」才送；识别还没跑完就继续等（不丢句）。
+            time.sleep(0.5)
+            # 提醒模式：松开按键后，从「话音落」算停顿，超阈值就把攒的散句合并送 LLM。
             if state["mode"] == "reminder" and state.get("rbuf") \
-                    and not state.get("speaking") and seg_queue.empty() \
-                    and state["status"] != "transcribing" \
+                    and not state.get("recording") and not state.get("speaking") \
+                    and seg_queue.empty() and state["status"] != "transcribing" \
                     and time.time() - state.get("last_seg_time", 0) > cfg.get("reminder_flush_seconds", 2.0):
                 flush_reminder_buffer()
-            # 听写模式的缓存不再因静默自动回填——只有说"发送"才回填（见 run_global_command）
-            if state["mode"] not in ("awake", "reminder") or not seg_queue.empty() or state.get("panel_sending"):
-                continue
-            # 提醒对话用更短的静默超时，避免上下文越拖越长
-            limit = cfg.get("reminder_idle_seconds", 60) if state["mode"] == "reminder" else cfg["sleep_after_seconds"]
-            if time.time() - state["last_activity"] > limit:
-                reason = ("💤 提醒对话静默超时，结束对话回到待唤醒。" if state["mode"] == "reminder"
-                          else "💤 静默超时，进入完整休眠并卸载模型，等待唤醒。")
-                enter_sleep(reason)
-
-    def nag_wake():
-        """催办开始：若在休眠就唤醒进「催办监听」态，好让 ASR 接住你的"知道了"；
-        若你正在听写/对话则不动模式，只是后台开始循环催（你说"知道了"即停）。"""
-        if state["mode"] == "sleep":
-            state["mode"] = "nag"
-            state["status"] = "awake"
-            state["last_activity"] = time.time()
-        print('🔔 到点提醒，开始催办（说"知道了"即停）…')
-
-    def nag_sleep():
-        """催办结束：仅当是催办把它从休眠唤醒的(mode==nag)才回休眠，
-        别打断你本来正在进行的听写/提醒对话。"""
-        if state["mode"] == "nag":
-            enter_sleep("💤 催办结束，回到待唤醒。")
-
-    reminder.on_nag_start = nag_wake
-    reminder.on_nag_stop = nag_sleep
+            # 热词学习只在明确空闲时做，避免和下一次录音/识别抢 llama-server。
+            if (state.get("asr_loaded") and not state.get("recording")
+                    and seg_queue.empty() and state["status"] != "transcribing"
+                    and time.time() - state["last_activity"] > 15
+                    and time.time() - state.get("last_hotword_try", 0) > 30
+                    and hotwords.has_backlog()):
+                state["last_hotword_try"] = time.time()
+                threading.Thread(
+                    target=hotwords.distill_all,
+                    args=(lambda: not state.get("recording") and not state["quit"],),
+                    daemon=True).start()
 
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=idle_watcher, daemon=True).start()
     reminder.start_watcher(lambda: state["quit"])  # 后台每分钟检查到点提醒，有就开催办
 
-    kws_stream = spotter.create_stream() if spotter is not None else None
-    kws_queue = queue.Queue() if kws_stream is not None else None
-
     def on_block(block):
-        """每块音频（PortAudio 回调线程，必须轻量）：记录音量给波形；待唤醒时把块入队交给 KWS 线程。"""
-        # 记录最近 40 帧 RMS（ponytail: GIL 下 list 读写够安全，仅用于可视化）
+        """每块音频（PortAudio 回调线程，必须轻量）：记录音量给波形。"""
         lv = state["levels"]
         lv.append(float(np.sqrt(np.mean(block ** 2))))
         if len(lv) > 40:
             del lv[:-40]
-        # KWS 解码搬到独立线程，回调里只入队：否则解码占着回调线程会 input overflow 丢唤醒音频
-        if kws_queue is not None and state["mode"] == "sleep":
-            kws_queue.put(block)
-
-    def kws_worker():
-        """待唤醒时持续从队列取音频喂 KWS，命中关键词则切到聆听态。独立线程，不阻塞录音回调。"""
-        while not state["quit"]:
-            try:
-                block = kws_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if state["mode"] != "sleep":
-                continue  # 已唤醒，丢弃入队后才切态的残留块
-            kws_stream.accept_waveform(cfg["sample_rate"], block)
-            while spotter.is_ready(kws_stream):
-                spotter.decode_stream(kws_stream)
-            hit = spotter.get_result(kws_stream)
-            if hit:
-                spotter.reset_stream(kws_stream)
-                recorder.discard_current()  # 丢弃含唤醒词的当前缓冲，避免被当正文转写
-                state["speaking"] = False  # 唤醒词那句话不算"正在说话"，别让面板一唤醒就显示提示
-                state["mode"] = "awake"
-                state["status"] = "awake"  # 立刻让悬浮框显示"聆听中"，否则唤醒后无反馈
-                state["last_activity"] = time.time()
-                print("✓ 已唤醒，开始聆听…")
-                state["warming"] = True  # 引擎冷启动中：圆环显示"正在初始化"，期间说的话直接丢弃不转写
-                state["warming_start"] = time.time()
-                # 冷热读旗标而不是现探 llama_asr.alive()：服务没起时那次探测要耗满 2s 超时
-                # （本机 loopback 对未监听端口是丢包，不是秒回拒连），排在应答前面就成了 2 秒静默。
-                cold = not state.get("asr_loaded")
-                threading.Thread(target=_wake_cue, args=(cold,), daemon=True).start()
-                def _warm_then_ready():
-                    try:
-                        warm_model()
-                    finally:
-                        state["warming"] = False
-                threading.Thread(target=_warm_then_ready, daemon=True).start()
-
-    def _wake_cue(cold):
-        """唤醒应答：冷启动播"别急着说"的长提示，热唤醒播轮换的短应答。"""
-        if cold:
-            tts.play_cue(_COLD_WAKE_CUE, _COLD_CUE_TEMPO)
-            return
-        i = state.get("wake_cue_i", 0)
-        state["wake_cue_i"] = i + 1
-        tts.play_cue(_WAKE_CUES[i % len(_WAKE_CUES)])
 
     def on_segment_cut(seg):
         """切句（话音落+静音确认）回调，PortAudio 线程：标记说完、记话音落时刻并入队。
@@ -1058,16 +918,12 @@ def main():
         seg_queue.put(seg)
 
     def on_speech_start():
-        """一段语音起点：标记正在说话（避免话说一半被判停顿误 flush），awake 态顺带刷休眠倒计时。
-        休眠中不置位——否则唤醒词那句话会让面板一唤醒就残留"正在说话"提示。"""
-        if state["mode"] == "sleep":
-            return
+        """一段语音起点：标记正在说话（避免话说一半被判停顿误 flush），顺带刷新活动时间。"""
         state["speaking"] = True
         screen_ctx.set_anchor()  # 记下开口这一刻在哪个窗口，中途切走了后台扫描就跳过
         if state.get("panel") is not None:
             state["panel"].notify_speech_start()
-        if state["mode"] == "awake":
-            state["last_activity"] = time.time()
+        state["last_activity"] = time.time()
 
     recorder = Recorder(
         cfg["sample_rate"],
@@ -1081,11 +937,54 @@ def main():
         vad=build_vad(cfg),
         device=cfg.get("input_device") or None,
     )
+
+    def start_recording():
+        """按住超过阈值：这时才打开麦克风；模型通常已在启动时加载好。"""
+        if state["quit"] or state.get("recording"):
+            return
+        if state.get("panel_editing"):
+            state["warn"] = ("面板编辑中，暂不开始录音。", time.time() + 3)
+            return
+        state["recording"] = True
+        state["overlay_show_at"] = time.time() + overlay_delay  # 延迟露脸，等麦克风真正开始采集
+        state["status"] = "awake"
+        state["speaking"] = False
+        state["last_activity"] = time.time()
+        state["levels"] = []
+        warm_model_async()  # 正常启动时已加载；这里兜底重试启动加载失败的情况
+        try:
+            recorder.start()
+            print("● 开始录音…")
+        except Exception as e:  # noqa: BLE001 麦克风被占用/设备拔出时别拖垮监听线程
+            state["recording"] = False
+            state["status"] = "idle"
+            state["warn"] = (f"麦克风打开失败：{e}", time.time() + 15)
+            print(f"[error] 开始录音失败：{e}")
+
+    def stop_recording():
+        """松开按键：关闭麦克风，把缓冲里剩下的语音切出来交给 worker。"""
+        if not state.get("recording"):
+            return
+        state["recording"] = False
+        try:
+            recorder.stop()
+        except Exception as e:  # noqa: BLE001
+            state["warn"] = (f"麦克风关闭异常：{e}", time.time() + 15)
+            print(f"[warn] 停止录音失败：{e}")
+        else:
+            # recorder.stop() 已把最后一段同步入队；再投结束标记，worker 转写完本轮
+            # 全部分段后自动发送。顺序不能反，否则最后一句会落到发送之后。
+            seg_queue.put(utterance_end)
+        state["speaking"] = False  # 松手即结束本轮说话；没有切出段时也别让悬浮窗停在"正在说话"
+        state["status"] = "transcribing" if not seg_queue.empty() else "idle"
+        state["last_activity"] = time.time()
+        print("■ 停止录音")
+
     def do_import(path):
-        """对给定文件跑导入：唤醒进提醒模式 + 抽字建提醒（在后台线程里跑，别卡监视线程）。
-        文件由主界面「导入」tab 选好后经触发文件传来（GUI 子进程不碰模型/TTS）。"""
+        """对给定文件跑导入：进入提醒模式 + 抽字建提醒（在后台线程里跑，别卡监视线程）。
+        文件由主界面「导入」tab 选好后经触发文件传来（GUI 子进程不碰模型）。"""
         if state["mode"] != "reminder":
-            reminder.clear()  # 从休眠/听写切入，作为一次全新提醒对话
+            reminder.clear()  # 从听写切入，作为一次全新提醒对话
             state["mode"] = "reminder"
         state["status"] = "awake"
         state["last_activity"] = time.time()
@@ -1126,19 +1025,26 @@ def main():
             time.sleep(0.5)
     threading.Thread(target=restart_trigger_watcher, daemon=True).start()
 
-    if kws_queue is not None:
-        threading.Thread(target=kws_worker, daemon=True).start()
-    recorder.start()  # 常驻监听，直到退出
-    ready_marker.write_text("1", encoding="utf-8")  # 真正开始监听了：悬浮窗/主界面的"初始化中"提示据此消失
+    # 只监听按键，不打开麦克风；真正录音在 start_recording() 里按需开流。
+    ptt = PushToTalk(ptt_key, ptt_hold, start_recording, stop_recording)
+    try:
+        ptt.start()
+    except Exception as e:  # noqa: BLE001 键盘钩子被安全软件限制时至少让程序继续跑
+        state["warn"] = (f"按键监听启动失败：{e}", time.time() + 30)
+        print(f"[error] 按住说话按键监听启动失败：{e}")
+
+    ready_marker.write_text("1", encoding="utf-8")  # 后台已就绪：悬浮窗/主界面的"初始化中"提示消失
     state["backend_ready"] = True
 
-    if overlay_thread is not None:
-        overlay_thread.join()  # 悬浮窗已在前面拉起独立线程跑，这里只是等它退出（用户点"退出程序"）
-    else:
-        try:
+    try:
+        if overlay_thread is not None:
+            overlay_thread.join()  # 悬浮窗已在前面拉起独立线程跑，这里只是等它退出（用户点"退出程序"）
+        else:
             keyboard.wait()
-        except KeyboardInterrupt:
-            print("\n退出。")
+    except KeyboardInterrupt:
+        print("\n退出。")
+    finally:
+        ptt.stop()
 
 
 if __name__ == "__main__":

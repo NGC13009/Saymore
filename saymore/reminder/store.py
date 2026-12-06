@@ -7,7 +7,7 @@ fired 的历史提醒躺在过去日期的文件里，天然被排除，system p
 （此前全塞一个文件，攒了两个月的每日课程提醒后把 llama-server 4096 上下文顶爆，报
 HTTP 400）。pop_due 仍会扫全部文件，不受此限——停机错过的过期未响提醒照样能补上。
 - due/created 都是本地朴素时间的 ISO 串（"2026-06-30T15:00:00"），用 datetime.fromisoformat 解析。
-- fired 标记已播报，调度器据此不重复播。
+- fired 标记已提示，调度器据此不重复提示。
 - repeat 可选，循环提醒到点后不熄火而是把 due 推到下一次（见 _step），due 变了就可能
   挪去另一天的文件：
   {"every_days":N} / {"weekly":[0..6]}（0=周一）/ {"monthly":true} / {"yearly":true}。
@@ -127,7 +127,7 @@ class Reminders:
 
     def all(self):
         """今天及以后到期的提醒（LLM 对话用的"现有提醒"快照）。过去日期的文件天然是已
-        播报的历史，不读——停机错过、仍未播报的过期提醒对话看不到，但 pop_due 照样会补播。"""
+        提示的历史，不读——停机错过、仍未提示的过期提醒对话看不到，但 pop_due 照样会补提示。"""
         today = datetime.now().strftime("%Y-%m-%d")
         with _lock:
             items = []
@@ -213,8 +213,8 @@ class Reminders:
         self._save_file(nfp, items)
 
     def pop_due(self, now=None):
-        """返回所有到点且未播报的提醒。一次性的标记 fired；循环的把 due 推到下一次（可能挪文件）。
-        扫全部文件（含过去日期），停机错过的过期未播报提醒也能补上。"""
+        """返回所有到点且未提示的提醒。一次性的标记 fired；循环的把 due 推到下一次（可能挪文件）。
+        扫全部文件（含过去日期），停机错过的过期未提示提醒也能补上。"""
         now = now or datetime.now()
         with _lock:
             due = []
@@ -280,7 +280,7 @@ def _selfcheck():
     # 只有到点的被弹出，且只弹一次
     due = r.pop_due()
     assert [x["id"] for x in due] == [rid1], due
-    assert r.pop_due() == [], "已播报的不该再弹"
+    assert r.pop_due() == [], "已提示的不该再弹"
     # 改时间会重置 fired，使其能再次触发
     r.update(rid2, due=datetime.now() - timedelta(seconds=1))
     assert [x["id"] for x in r.pop_due()] == [rid2]

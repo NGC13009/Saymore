@@ -1,4 +1,4 @@
-"""提醒模式的对话逻辑——把一句用户话变成「执行动作 + 一句朗读回复」。
+"""提醒模式的对话逻辑——把一句用户话变成「执行动作 + 一句提示回复」。
 
 设计要点：状态的唯一真相是 reminders.json，每轮都把它的最新快照塞进系统提示，
 所以聊天历史只用来接住眼前几句的指代，可随便丢（定长 deque）。LLM 只输出 JSON。
@@ -73,9 +73,9 @@ def _execute(store, action):
 
 
 def handle(store, history, user_text, llm_cfg, chat_fn):
-    """处理一轮：返回 (要朗读的话, 真正执行成功的 actions 列表)。history 是定长 deque，就地追加。
+    """处理一轮：返回 (要显示的话, 真正执行成功的 actions 列表)。history 是定长 deque，就地追加。
     chat_fn(messages, cfg)->str 由调用方注入（运行时=llama-server 提醒人格，造数据=教师）。
-    actions 供调用方统计（如文件导入分块处理时数一共建了几条，不必每块都朗读）；被去重跳过
+    actions 供调用方统计（如文件导入分块处理时数一共建了几条，不必每块都提示）；被去重跳过
     或执行失败的动作不会出现在返回的 actions 里。"""
     history.append({"role": "user", "content": user_text})
     messages = [{"role": "system", "content": build_system(store)}] + list(history)

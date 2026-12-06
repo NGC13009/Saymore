@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""comtypes 生成的 COM 包装(UIAutomation / SAPI)放哪。
+"""comtypes 生成的 COM 包装(UIAutomation)放哪。
 
 打包后 comtypes 默认写 %TEMP%\\comtypes_cache\\Saymore-310\\,而 TEMP 会被 Windows
 存储感知/磁盘清理删掉;comtypes 只在 import 时建一次目录,删了不会重建 → UIA 加载失败,
@@ -16,7 +16,7 @@ def _under_temp(p):
 
 
 def ensure():
-    """保证 comtypes 缓存目录在且不在 TEMP。须在 import uiautomation / CreateObject 之前调。"""
+    """保证 comtypes 缓存目录在且不在 TEMP。须在 import uiautomation 之前调。"""
     try:
         import comtypes.client
         import comtypes.gen

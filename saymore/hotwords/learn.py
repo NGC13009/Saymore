@@ -1,4 +1,4 @@
-"""热词自学习：每句口述回填时快照文本，休眠时交给本地 llama-server(extract 人格)
+"""热词自学习：每句口述回填时快照文本，空闲时交给本地 llama-server(extract 人格)
 切词；按最近出现时间（2/3）和累计次数（1/3）的名次融合排序，写入 hotwords.txt
 喂给 Qwen3-ASR 的 context 偏置。越新、越常说的词越靠前。
 数据文件（均在脚本目录，不入库）：
@@ -139,8 +139,13 @@ class HotWords:
         old_file.rename(old_file.with_suffix(".jsonl.bak"))
         print(f"[hotwords] 历史已按日期拆成 {len(outs)} 个文件（typed_history/），原文件留档 .bak")
 
+    def has_backlog(self):
+        """是否有待提炼的历史，且当前没在提炼。空闲维护线程据此决定要不要开一轮。"""
+        with self._lock:
+            return bool(self._dirty and not self._busy and self.extract_fn)
+
     def record(self, final):
-        """记一条口述文本快照到当天的文件，供休眠时切词计频。"""
+        """记一条口述文本快照到当天的文件，供空闲时切词计频。"""
         final = (final or "").strip()
         if not final:
             return
@@ -155,8 +160,8 @@ class HotWords:
         print(f"[hotwords] 已记录口述文本 {len(final)} 字")
 
     def distill_all(self, keep_going):
-        """休眠时调用（同步，调用方自开线程）：一轮轮切完积压历史，keep_going() 为假（被唤醒）就停。
-        只在休眠做，不和唤醒期的识别抢 llama-server 单槽；当前语境的术语已由屏幕切词实时补上。"""
+        """空闲时调用（同步，调用方自开线程）：一轮轮切完积压历史，keep_going() 为假（开始录音）就停。
+        只在没录音时做，不和识别抢 llama-server 单槽；当前语境的术语已由屏幕切词实时补上。"""
         while keep_going():
             with self._lock:
                 if self._busy or not self._dirty or not self.extract_fn or not self.history_dir.exists():
@@ -203,7 +208,7 @@ class HotWords:
             t0 = time.time()
             out = self.extract_fn(EXTRACT_SYSTEM, body)
             if not out:  # server 没活着/没输出：不推进 done，否则这批历史被静默跳过
-                print("[hotwords] [error] 切词返回空（llama-server 未运行？），本批不推进，下次休眠重试")
+                print("[hotwords] [error] 切词返回空（llama-server 未运行？），本批不推进，下次空闲重试")
                 self._dirty = True
                 return False
             words = _parse_words(out)

@@ -34,7 +34,8 @@ class CapsuleWindowTest(unittest.TestCase):
         polished = threading.Event()
         buffer = Buffer()
         state = {"mode": "awake", "status": "awake", "levels": [], "quit": False,
-                 "panel": buffer, "runtime": {"ready": True}, "glass_cfg": {"max_h": 240}}
+                 "panel": buffer, "runtime": {"ready": True}, "glass_cfg": {"max_h": 240},
+                 "overlay_always_visible": True}  # 交互验收固定常驻，默认隐藏逻辑见 test_overlay_visibility
         views, sent, copied, notices, errors = [], [], [], [], []
         opened = threading.Event()
         original_toolbar = overlay.draw_toolbar

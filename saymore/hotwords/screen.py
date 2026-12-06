@@ -266,7 +266,7 @@ class ScreenContext:
             return "\n".join(self._terms)
 
     def start(self, should_scan):
-        """起后台线程：should_scan() 为真(唤醒态且未退出)时每 interval 秒扫一次。
+        """起后台线程：should_scan() 为真(空闲且未退出)时每 interval 秒扫一次。
         extractor 为 None 则不启动(功能停用)。转写只读 terms_str() 的缓存。"""
         if self.extractor is None:
             return

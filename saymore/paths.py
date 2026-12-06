@@ -3,7 +3,7 @@
 
 开发态：PROJECT_ROOT = saymore/../ (仓库根)。
 打包态(PyInstaller onedir)：PROJECT_ROOT = Saymore.exe 所在目录,而不是 _internal/。
-这样 config.json / logs / 下载的 models / kws-model / polish_lora 等用户可见资源
+这样 config.json / logs / 下载的 models / polish_lora 等用户可见资源
 就摆在 {app}\ 根,别再埋 _internal 里；_internal 只留 Python 运行时。
 一般相对路径按项目根解析；打包版历史切词放在独立用户目录，卸载后保留。"""
 import os

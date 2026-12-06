@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""设置面板（数据 + 后端）：精简后设置界面只剩「各种语音命令词」+「热词」，由 main_window 的
+"""设置面板（数据 + 后端）：常用输入设置 +「各种语音命令词」+「热词」，由 main_window 的
 「设置」tab 渲染，本模块不再自己开窗。
 
 对外：CATEGORIES（界面显示哪些项）、settings_data(cfg, cfg_dir)（喂前端的结构）、
 save(config_path, payload)。
-精简原则见 CLAUDE：日常不碰的项（灵敏度/切句/整理开关/面板尺寸/高级等）一律「删界面行、
+精简原则见 CLAUDE：日常不碰的项（灵敏度/切句/面板尺寸/高级等）一律「删界面行、
 留 config 键」——它们仍在 config.json 里带默认值，只是不在界面上露，power user 改 json 即可。
 保存只覆盖界面出现过的键，其余键原样保留。
 
@@ -14,33 +14,41 @@ import json
 import os
 from pathlib import Path
 
-# 每类：(标题, 注解, [(key, 标签, 说明, 类型, 选项)])。当前全是 list（一组命令词，前端用小方块展示）。
+# 每类：(标题, 注解, [(key, 标签, 说明, 类型, 选项)])。类型对应前端控件：
+# bool 开关、mic 麦克风、select 下拉、float/int 数字、list 命令词方块、text 单行文本。
 # 两类按作用域分门别类：整程序 / 语音输入。注解让用户一眼分清这类是干什么的。
-# 选项(第 5 项)：select 用它列候选；list 可传 {"single": True} 表示只保留一个方块（如唤醒词）。
+# 选项(第 5 项)：select 用它列候选；list 可传 {"single": True} 表示只保留一个方块。
 CATEGORIES = [
     ("通用设置", "", [
         ("autostart", "开机自启", "登录 Windows 时自动在后台启动 Saymore",
          "bool", None),
+        ("overlay_always_visible", "常驻显示猫猫球",
+         "关闭时只在录音、识别、整理、发送过程中出现，发送完成即隐藏；开启后始终显示",
+         "bool", None),
+        ("overlay_delay_seconds", "悬浮窗延迟（秒）",
+         "录音开始后延迟这么久才弹出猫猫球，等麦克风真正开始采集；设为 0 则立即可见",
+         "float", None),
         ("input_device", "麦克风", "系统里所有输入设备都在下拉里，选完对着绿条说两句能跳就是选对了；改动重启生效", "mic", None),
         ("device", "计算设备", "语音识别 + 文本整理都用这个跑（同一个本地模型进程）", "select",
          [("cuda", "GPU", "显卡加速，速度快,推荐"),
           ("cpu", "CPU", "纯 CPU 推理，不挑显卡但会变慢，具体幅度因 CPU 型号而异")]),
-        ("wake_words", "唤醒词", "唤醒程序，进入听写模式", "list", {"single": True}),
-        ("sleep_words", "休眠词", "让程序进入休眠状态，释放显存", "list", None),
+        ("ptt_key", "按住说话按键", "按住此键超过阈值后开始录音，松开停止。默认 caps lock，长按录音后会还原大写锁定；也可填 right alt / f8 / ctrl+space", "text", None),
+        ("ptt_hold_seconds", "长按阈值（秒）", "按下并保持超过这个时长才算有效录音；太短就松开不会打开麦克风", "float", None),
         ("quit_words", "退出词", "退出应用程序", "list", None),
     ]),
     ("语音输入", "", [
-        ("polish_mode", "整理模式", "停顿数秒后自动按此模式整理面板文字", "select",
+        ("auto_polish", "自动整理", "每次语音输入完成后，先用本地模型整理全文再自动发送；关闭则直接把识别原文发送到光标处，手动整理仍然可用", "bool", None),
+        ("polish_mode", "整理模式", "自动整理或手动整理时使用的风格", "select",
          [("小范围整理", "轻度整理", "仅对原文做小幅度的改动，尽量保持原意"),
           ("深度整理", "深度整理", "对全文重排、润色，转为书面化风格"),
           ("邮件整理", "邮件整理", "整成得体的邮件格式"),
           ("00后整理", "00后整理", "改成年轻化网感语气")]),
-        ("send_words", "发送指令词", "将当前缓存下来已转换的文字，填入当前光标处的输入框", "list",
+        ("send_words", "发送指令词", "手动触发发送；正常情况下每次语音输入完成会自动发送，这里用于发送失败后补发", "list",
          {"toggle": {"key": "auto_enter", "label": "自动回车",
                      "desc": "关闭，则只把缓存下来的文字放入光标所在的输入框，不按回车提交"}}),
         ("undo_words", "回退指令词", "删掉面板里最近攒进去的一句", "list", None),
         ("clear_words", "清空指令词", "将缓存面板里全部文字清掉", "list", None),
-        ("polish_words", "文本整理指令词", "不等停顿倒计时，立即按当前整理模式整理面板文字", "list", None),
+        ("polish_words", "文本整理指令词", "立即按当前整理模式整理面板里的文字（自动整理关闭或发送失败时可用）", "list", None),
     ]),
 ]
 
@@ -180,6 +188,12 @@ def settings_data(cfg, cfg_dir):
             "hotwords": _cats_data(HOTWORD_CATEGORIES, cfg, cfg_dir)}
 
 
+def wordlists(cfg, cfg_dir):
+    """当前词表文件内容 {key: [words]}。主界面常驻后重新显示时用它刷新 textarea。"""
+    cfg_dir = Path(cfg_dir)
+    return {k: _read_wordlist(_wordlist_path(k, cfg, cfg_dir)) for k in _WORDLIST_OPTS}
+
+
 def save(config_path, payload):
     """把界面改动写回 config.json / 词表文件，只覆盖 CATEGORIES 里出现过的键。
     wordlist 类型写入外部 .txt 文件，不动 config。数字非法抛 ValueError。"""
@@ -205,35 +219,41 @@ if __name__ == "__main__":
 
     assert _parse("a\nb, c", "list") == ["a", "b", "c"]
     assert _parse("300.0", "int") == 300 and _parse(True, "bool") is True
+    assert _parse("0.3", "float") == 0.3
     assert _to_str(["x"], "list") == ["x"] and _to_str(None, "str") == ""
     assert _parse("apple\nprompt engineering\n", "wordlist") == ["apple", "prompt engineering"]
     keys = [k for _, _, fs in _ALL_CATEGORIES for k, *_ in fs]
     assert len(keys) == len(set(keys)), "有重复配置键"
+    from unittest.mock import patch
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         cf = td / "config.json"
-        cf.write_text('{"wake_words":["旧"],"paste":true,"unknown":1,"qwen_context_file":"terms.txt"}',
+        cf.write_text('{"ptt_key":"f8","ptt_hold_seconds":0.3,"paste":true,"unknown":1,"qwen_context_file":"terms.txt"}',
                       encoding="utf-8")
         (td / "terms.txt").write_text("claude\nopenai\n", encoding="utf-8")
-        data = settings_data(json.loads(cf.read_text(encoding="utf-8")), td)
-        assert set(data.keys()) == {"settings", "hotwords"}
-        wake_field = next(f for cat in data["settings"] for f in cat["fields"] if f["key"] == "wake_words")
-        assert wake_field["value"] == ["旧"]
-        terms_field = next(f for cat in data["hotwords"] for f in cat["fields"] if f["key"] == "terms_file")
-        assert terms_field["value"] == ["claude", "openai"], terms_field
-        hot_field = next(f for cat in data["hotwords"] for f in cat["fields"] if f["key"] == "hotwords_file")
-        assert hot_field["value"] == [], hot_field  # 文件不存在→空
-        # 命令词分类里不应出现 wordlist 字段
-        assert not any(f["type"] == "wordlist" for cat in data["settings"] for f in cat["fields"])
-        # 保存：命令词写 config，词表写文件（不动 config）
-        save(cf, {"wake_words": "新词\n另一个", "bogus": "x",
-                  "terms_file": "claude\nopenai\nanthropic",
-                  "hotwords_file": "热词一\n热词二"})
-        saved = json.loads(cf.read_text(encoding="utf-8"))
-        assert saved["wake_words"] == ["新词", "另一个"] and saved["paste"] is True \
-            and saved["unknown"] == 1 and "bogus" not in saved, saved
-        assert (td / "terms.txt").read_text(encoding="utf-8").splitlines() \
-            == ["claude", "openai", "anthropic"]
-        assert (td / "hotwords.txt").read_text(encoding="utf-8").splitlines() \
-            == ["热词一", "热词二"]
+        # 热词文件在真实运行中是 _resolve("hotwords.txt")，自检时把它重定向到临时目录。
+        with patch("saymore.paths._resolve", lambda name: td / name):
+            data = settings_data(json.loads(cf.read_text(encoding="utf-8")), td)
+            assert set(data.keys()) == {"settings", "hotwords"}
+            ptt_field = next(f for cat in data["settings"] for f in cat["fields"] if f["key"] == "ptt_key")
+            assert ptt_field["value"] == "f8"
+            terms_field = next(f for cat in data["hotwords"] for f in cat["fields"] if f["key"] == "terms_file")
+            assert terms_field["value"] == ["claude", "openai"], terms_field
+            hot_field = next(f for cat in data["hotwords"] for f in cat["fields"] if f["key"] == "hotwords_file")
+            assert hot_field["value"] == [], hot_field  # 文件不存在→空
+            assert wordlists(json.loads(cf.read_text(encoding="utf-8")), td) == {
+                "terms_file": ["claude", "openai"], "hotwords_file": []}
+            # 命令词分类里不应出现 wordlist 字段
+            assert not any(f["type"] == "wordlist" for cat in data["settings"] for f in cat["fields"])
+            # 保存：命令词写 config，词表写文件（不动 config）
+            save(cf, {"ptt_key": "ctrl+space", "bogus": "x",
+                      "terms_file": "claude\nopenai\nanthropic",
+                      "hotwords_file": "热词一\n热词二"})
+            saved = json.loads(cf.read_text(encoding="utf-8"))
+            assert saved["ptt_key"] == "ctrl+space" and saved["paste"] is True \
+                and saved["unknown"] == 1 and "bogus" not in saved, saved
+            assert (td / "terms.txt").read_text(encoding="utf-8").splitlines() \
+                == ["claude", "openai", "anthropic"]
+            assert (td / "hotwords.txt").read_text(encoding="utf-8").splitlines() \
+                == ["热词一", "热词二"]
     print("settings_window 自检通过")

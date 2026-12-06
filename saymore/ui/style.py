@@ -49,10 +49,119 @@ def flat_button(parent, text, command, fg=ACCENT, bg=None, font=FONT):
     return b
 
 
+_TK_WARNED = False
+
+
+def _warn_tk_missing_once():
+    global _TK_WARNED
+    if not _TK_WARNED:
+        _TK_WARNED = True
+        print("[warn] 未安装 tkinter，右键菜单/确认框改用系统原生控件")
+
+
+def _popup_menu_win32(items):
+    """没有 tkinter 时的兜底：系统原生弹出菜单。
+
+    Tk 版菜单是自绘的 Apple 风；这里只保证功能可用。屏幕外 1x1 的 STATIC 工具窗口
+    作为菜单所有者（TrackPopupMenu 需要 hWnd 才能正确处理点击外部关闭），在同一
+    线程里创建、弹完即销毁。"""
+    import ctypes
+    from ctypes import wintypes
+
+    u = ctypes.windll.user32
+    k = ctypes.windll.kernel32
+    try:
+        u.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        u.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # 与悬浮窗同一坐标系
+    except (AttributeError, OSError):
+        pass
+    u.CreateWindowExW.restype = wintypes.HWND
+    u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                  wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+                                  ctypes.c_void_p, ctypes.c_void_p]
+    u.CreatePopupMenu.restype = ctypes.c_void_p
+    u.AppendMenuW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    u.AppendMenuW.restype = wintypes.BOOL
+    u.TrackPopupMenu.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
+    u.TrackPopupMenu.restype = ctypes.c_int
+    u.DestroyMenu.argtypes = [ctypes.c_void_p]
+    u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u.SetForegroundWindow.argtypes = [wintypes.HWND]
+    u.GetForegroundWindow.restype = wintypes.HWND
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u.DestroyWindow.argtypes = [wintypes.HWND]
+    k.GetModuleHandleW.restype = ctypes.c_void_p
+    k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    k.GetCurrentThreadId.restype = wintypes.DWORD
+
+    hinst = k.GetModuleHandleW(None)
+    # 隐藏窗口做菜单所有者时 SetForegroundWindow 常失败，点菜单外面就关不掉；
+    # 改成屏幕外 1x1 的可见工具窗口，菜单关闭后再把前台还给原窗口。
+    hwnd = u.CreateWindowExW(0x80, "STATIC", "", 0x90000000, -32000, -32000, 1, 1,
+                             None, None, hinst, None)
+    prev_fg = u.GetForegroundWindow()
+    # 后台线程直接 SetForegroundWindow 常被 Windows 拒绝，菜单会闪一下就消失。
+    # 临时附加到当前前台线程的输入队列，拿到前台权限后再弹。
+    if hwnd:
+        tid_fg = u.GetWindowThreadProcessId(prev_fg, None) if prev_fg else 0
+        tid_me = k.GetCurrentThreadId()
+        attached = bool(prev_fg and tid_fg and tid_fg != tid_me
+                        and u.AttachThreadInput(tid_me, tid_fg, True))
+        u.SetForegroundWindow(hwnd)
+        if attached:
+            u.AttachThreadInput(tid_me, tid_fg, False)
+    menu = u.CreatePopupMenu()
+    try:
+        callbacks = {}
+        idx = 1
+        for item in items:
+            if item is None:
+                u.AppendMenuW(menu, 0x800, 0, None)  # MF_SEPARATOR
+                continue
+            callbacks[idx] = item[1]
+            u.AppendMenuW(menu, 0, idx, item[0])       # MF_STRING
+            idx += 1
+        pt = wintypes.POINT()
+        u.GetCursorPos(ctypes.byref(pt))
+        cmd = u.TrackPopupMenu(menu, 0x0102, pt.x, pt.y, 0, hwnd, None)  # TPM_RETURNCMD|RIGHTBUTTON
+        if hwnd:
+            u.PostMessageW(hwnd, 0, 0, 0)  # 允许菜单在点击外部后正常关闭
+        if cmd in callbacks:
+            callbacks[cmd]()
+    finally:
+        u.DestroyMenu(menu)
+        if hwnd:
+            u.DestroyWindow(hwnd)
+        if prev_fg and prev_fg != hwnd:
+            u.SetForegroundWindow(prev_fg)
+
+
+def _confirm_win32(title, text):
+    """没有 tkinter 时的兜底：系统 Yes/No 对话框。"""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    u.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    u.MessageBoxW.restype = ctypes.c_int
+    flags = 0x4 | 0x20 | 0x10000 | 0x40000  # MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST
+    return u.MessageBoxW(None, text, title, flags) == 6  # IDYES
+
+
 def popup_menu(items):
     """光标处弹出 Apple 风菜单。items=[(文字, 回调) 或 None(分隔线)]，点项执行回调后关闭；
     鼠标移开 0.5s、失焦或 Esc 关闭。自带 Tk 实例，须在后台线程调用。"""
-    import tkinter as tk
+    try:
+        import tkinter as tk
+    except ImportError:
+        _warn_tk_missing_once()
+        _popup_menu_win32(items)
+        return
 
     root = tk.Tk()
     root.overrideredirect(True)   # 无系统边框，自己画
@@ -107,7 +216,11 @@ def popup_menu(items):
 def confirm(title, text, ok="确认", cancel="取消", danger=False):
     """Apple 风确认框：白卡片、右下角 取消/确认 文字按钮。返回 True/False。
     自带 Tk 实例并阻塞到用户选择，与 MessageBox 一样在调用线程里用。"""
-    import tkinter as tk
+    try:
+        import tkinter as tk
+    except ImportError:
+        _warn_tk_missing_once()
+        return _confirm_win32(title, text)
 
     result = [False]
     root = tk.Tk()
@@ -140,7 +253,11 @@ def confirm(title, text, ok="确认", cancel="取消", danger=False):
 
 if __name__ == "__main__":
     # 自检：常量齐全 + flat_button/round_corners 不炸（无头也能建 Tk）
-    import tkinter as tk
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("ui_style 自检跳过（未安装 tkinter，运行时走原生菜单兜底）")
+        raise SystemExit(0)
     r = tk.Tk()
     r.withdraw()
     f = tk.Frame(r, bg=BG)

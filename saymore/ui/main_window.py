@@ -3,7 +3,7 @@
 悬浮圆环右键「主界面」拉起本窗口；设置、历史、导入原本各自的窗口/右键项全部收进这里。
 
 设置面板数据/保存复用 settings_window，历史两类记录复用 history_view，导入借 pywebview 原生
-选文件框选中路径后写一个触发文件、由语音进程接住跑导入（GUI 子进程不碰模型/TTS，见 voice_input）。
+选文件框选中路径后写一个触发文件、由语音进程接住跑导入（GUI 子进程不碰模型，见 voice_input）。
 
 pywebview 事件循环占主线程，主程序主线程被语音循环占着，所以 show() 用子进程拉起本文件
 （它自己的主线程跑窗口）。设置改动直接写 config.json（重启生效）。"""
@@ -11,14 +11,27 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
+from saymore.ui import MAIN_WINDOW_TITLE
 import saymore.ui.settings as settings_window
 import saymore.ui.history as history_view
-import saymore.audio.mic_probe as mic_probe
 import saymore.win.autostart as autostart
-from saymore import runtime_check, downloader
+from saymore.win.ui_window import (clear_pid, create_show_event, focus_existing_wait,
+                                   ui_tag, write_pid)
+from saymore import runtime_check
 import saymore.ui.update_banner as update_banner
+
+
+def _read_cfg(config_path):
+    """读 config 并覆盖开机自启：真源是注册表 Run 项，用户可能在任务管理器里关过，
+    界面必须显示真实状态。"""
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    cfg["autostart"] = autostart.is_enabled()
+    return cfg
+
+
 def _build_html(cfg, cfg_dir, history_dir, reminders_log, tab):
     payload = {
         "settings": settings_window.settings_data(cfg, cfg_dir),
@@ -45,6 +58,9 @@ class _Api:
         self._reminders_log = reminders_log
         self._window = None  # _run_gui 建窗后回填，供选文件框用
         self._meter = None   # 麦克风电平表探针，页面按需 start/stop
+        self._meter_lock = threading.Lock()  # 隐藏与页面重新显示并发时，别让探针在隐藏后又被拉起
+        self._is_visible = None  # 回填 host._visible；关窗后页面迟到的 mic_meter_start 直接忽略
+        self._hide = None    # 常驻模式下的隐藏回调；None=旧行为，关闭即销毁窗口
         self.allow_close = False  # True=真要销毁窗口了；区分"用户点了关闭"和"win.destroy()自己触发的 closing 事件"
 
     def save(self, payload):
@@ -61,7 +77,7 @@ class _Api:
         return {"ok": True, "msg": "已保存"}
 
     def pick_import(self):
-        """弹原生选文件框选中路径 → 写触发文件，交给语音进程跑导入（本进程不碰模型/TTS）。"""
+        """弹原生选文件框选中路径 → 写触发文件，交给语音进程跑导入（本进程不碰模型）。"""
         import webview
         try:
             types = ("支持的文件 (*.txt;*.docx;*.xlsx;*.pptx;*.png;*.jpg;*.jpeg;*.bmp;*.webp)",
@@ -87,6 +103,32 @@ class _Api:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "msg": f"删除失败：{e}"}
 
+    def load_history(self):
+        """常驻窗口重新显示时刷新历史：语音输入 / 提醒变更两份列表。"""
+        try:
+            return {"ok": True,
+                    "voice": [{"t": t, "text": s}
+                              for t, s in history_view.recent_entries(self._history_dir)],
+                    "reminder": [{"t": t, "action": a, "text": s}
+                                 for t, a, s in history_view.reminder_changes(self._reminders_log)]}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "msg": str(e)}
+
+    def load_wordlists(self):
+        """重新读词表文件；页面只在用户没改动该 textarea 时才采用新值。"""
+        try:
+            cfg = json.loads(Path(self._cfg).read_text(encoding="utf-8"))
+            return {"ok": True, "lists": settings_window.wordlists(cfg, Path(self._cfg).parent)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "msg": str(e)}
+
+    def read_autostart(self):
+        """开机自启的真源是注册表；外部（任务管理器）改过时，重新显示也能对上。"""
+        try:
+            return {"ok": True, "value": autostart.is_enabled()}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "msg": str(e)}
+
     def copy_text(self, text):
         """历史记录复制：WebView2 里 navigator.clipboard 常被拒、execCommand 失败又不抛错，走 Python 写剪贴板才可靠。"""
         import pyperclip
@@ -105,8 +147,11 @@ class _Api:
             return {"ok": False, "msg": f"重启失败：{e}"}
 
     def list_input_devices(self):
-        """[{'name','is_default'}...]，页面初始化下拉时调一次。"""
+        """[{'name','is_default'}...]，页面初始化下拉时调一次。
+        mic_probe 依赖 sounddevice，导入要初始化 PortAudio（约 0.4s）。延迟到页面真正
+        需要设备列表时再导入，别拖慢每次主界面从托盘弹出的首帧时间。"""
         try:
+            from saymore.audio import mic_probe
             return {"ok": True, "devices": mic_probe.list_input_devices()}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "msg": str(e), "devices": []}
@@ -114,25 +159,33 @@ class _Api:
     def mic_meter_start(self, device_name):
         """启电平表探针（切设备就再调一次，内部会先 stop 旧的）。"""
         try:
-            if self._meter is None:
-                self._meter = mic_probe.LevelMeter(device_name or "")
-            else:
-                self._meter.device_name = device_name or ""
-            self._meter.start()
+            from saymore.audio import mic_probe
+            with self._meter_lock:
+                if self._meter is None:
+                    self._meter = mic_probe.LevelMeter(device_name or "")
+                else:
+                    self._meter.device_name = device_name or ""
+                if self._is_visible is not None and not self._is_visible():
+                    # 页面在隐藏后仍有迟到的 start 调用：不要重新打开麦克风
+                    self._meter.stop()
+                    return {"ok": True}
+                self._meter.start()
             return {"ok": True}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "msg": str(e)}
 
     def mic_meter_read(self):
         """页面轮询一次的最新 RMS（0..1）+ 错误信息。"""
-        if self._meter is None:
-            return {"rms": 0.0, "err": None}
-        rms, err = self._meter.latest()
-        return {"rms": rms, "err": err}
+        with self._meter_lock:
+            if self._meter is None or (self._is_visible is not None and not self._is_visible()):
+                return {"rms": 0.0, "err": None}
+            rms, err = self._meter.latest()
+            return {"rms": rms, "err": err}
 
     def mic_meter_stop(self):
-        if self._meter is not None:
-            self._meter.stop()
+        with self._meter_lock:
+            if self._meter is not None:
+                self._meter.stop()
         return {"ok": True}
 
     def runtime_scan(self):
@@ -225,7 +278,6 @@ class _Api:
             self._window.minimize()
 
     def close(self):
-        import webview
         # 关窗不等于退出程序（后台仍在托盘运行）——写触发文件，交语音进程从真正的托盘图标弹
         # 系统气泡通知；这里不弹窗口内提示，因为窗口马上就没了，用户根本看不到。
         # 只在主界面第一次关闭时提示一次：有 .tray_notice_seen 标记就说明用户已经知道了，
@@ -238,116 +290,246 @@ class _Api:
                 seen.write_text("1", encoding="utf-8")
         except Exception:
             pass
-        self.allow_close = True
         if self._meter is not None:
-            self._meter.stop()
+            self.mic_meter_stop()
+        if self._hide is not None:
+            # 常驻模式：只隐藏，WebView2 继续热着，下次打开约 0.1s
+            self._hide()
+            return
+        import webview
+        self.allow_close = True
         for w in list(webview.windows):
             w.destroy()
 
 
 _UI_LOCK = None  # 单例互斥量句柄,进程生命周期内必须挂着不释放
 
-
-def _focus_existing_wait(timeout_s: float = 5.0) -> bool:
-    """轮询等一个已有主窗现身并前置。给"另一实例正在建窗但还没显示"的场景兜底。"""
-    if os.name != "nt":
-        return False
-    import time as _t
-    deadline = _t.monotonic() + timeout_s
-    while _t.monotonic() < deadline:
-        if _focus_existing():
-            return True
-        _t.sleep(0.1)
-    return False
+# 预热窗口先加载这个空壳：不跑设置页 JS，避免后台占着麦克风/定时器；
+# WebView2 环境与浏览器进程已提前就位，真正打开时再 load_html 完整页面（实测约 0.12s）。
+_PREWARM_HTML = ("<!doctype html><html><head><meta charset=\"utf-8\">"
+                 "<style>html,body{height:100%;margin:0;background:#fff}</style>"
+                 "</head><body></body></html>")
 
 
-def _run_gui(config_path, history_dir, reminders_log, import_trigger, restart_trigger, tab):
-    """在本进程主线程开原生窗口并阻塞，直到关闭。由 show() 拉起的子进程执行。"""
-    # 单实例守卫:托盘双击/上层重复 spawn 有可能同时拉起多个 UI 子进程,pywebview 建窗
-    # 要几百 ms,窗真正出现前 FindWindowW 查不到,老的 _focus_existing() 挡不住。
-    # 靠命名互斥量从进程侧兜底:已有实例就轮询等它的窗现身、前置,然后本进程退出。
-    # 按 config_path 区分,让开发版和打包版可以各开各的 UI。
+class _WindowHost:
+    """主界面窗口宿主：常驻期间负责显示/隐藏、响应跨进程显示请求、跟随语音后端退出。
+
+    关窗不销毁窗口，只 hide()。预热窗口第一次显示前才载入完整页面；之后靠页面里的
+    __onShow() 增量刷新，不再整页导航（导航会拆掉未完成的 JS 桥接回调）。
+    """
+
+    def __init__(self, win, api, config_path, history_dir, reminders_log, prewarm_mode):
+        self.win = win
+        self.api = api
+        self._config_path = config_path
+        self._history_dir = history_dir
+        self._reminders_log = reminders_log
+        self._prewarm_mode = prewarm_mode  # True=预热：先隐藏，等真正请求再露脸
+        self._page_is_ui = not prewarm_mode  # 预热窗口当前是空白占位页，第一次显示要换成完整页面
+        self._ready = threading.Event()   # 首次页面加载完成，才能处理显示请求
+        self._page_loaded = threading.Event()
+        self._visible = False
+        self._lock = threading.Lock()
+
+    def build(self, tab):
+        cfg = _read_cfg(self._config_path)
+        return _build_html(cfg, Path(self._config_path).parent,
+                           self._history_dir, self._reminders_log, tab)
+
+    def on_loaded(self):
+        self._page_loaded.set()
+        self._ready.set()
+        if self._visible:
+            self._notify_shown()
+
+    def on_shown(self):
+        if self._prewarm_mode:
+            # 预热窗口只建壳，别自己弹出来；真正显示时由 _raise() 调 win.show()
+            return
+        self._visible = True
+        self._raise()
+        # 冷启动时页面随后才 loaded；这里提前通知，保证麦克风探针/定时器能启动
+        self._notify_shown()
+
+    def _raise(self):
+        try:
+            self.win.restore()
+        except Exception:
+            pass
+        try:
+            self.win.show()
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] 主窗显示失败: {e}")
+
+    def _notify_shown(self, tab=None):
+        """告诉页面“已显示”：刷新历史/运行环境/词表，恢复定时器和麦克风探针。"""
+        arg = json.dumps(tab, ensure_ascii=False) if tab else ""
+
+        def run():
+            try:
+                self.win.evaluate_js(f"window.__onShow && window.__onShow({arg})")
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] 主界面刷新失败: {e}")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def present(self, tab):
+        """把窗口显示出来。预热窗口第一次显示前才载入完整页面；之后不再导航，
+        只调页面里的 __onShow() 增量刷新历史/运行环境/词表，避免拆掉未完成的 JS 桥接调用。"""
+        if not self._ready.is_set():
+            return False
+        with self._lock:
+            if not self._page_is_ui:
+                self._page_loaded.clear()
+                self.win.load_html(self.build(tab))
+                if not self._page_loaded.wait(3.0):
+                    print("[warn] 主界面页面载入超时，直接显示")
+                self._page_is_ui = True
+            self._visible = True
+            self._raise()
+        self._notify_shown(tab)
+        return True
+
+    def hide(self):
+        """关窗：只隐藏，进程和 WebView2 继续热着。"""
+        with self._lock:
+            self._visible = False
+        self.api.mic_meter_stop()
+        try:
+            self.win.hide()
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] 主窗隐藏失败: {e}")
+
+    def shutdown(self):
+        """真正退出：后端没了/重启/更新时调用，别留幽灵进程。"""
+        with self._lock:
+            self._visible = False
+        self.api.allow_close = True
+        self.api.mic_meter_stop()
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def watch(self, event_handle, backend_pid):
+        """显示请求监听 + 后端存活监视。"""
+        from saymore.win.ui_window import consume_show_request, process_alive, wait_show_event
+        while True:
+            wait_show_event(event_handle, 1000)
+            if backend_pid and not process_alive(backend_pid):
+                self.shutdown()
+                return
+            if not self._ready.is_set():
+                continue  # 首次页面还在加载；请求留在触发文件里
+            tab = consume_show_request(self._config_path)
+            if tab is None:
+                continue
+            try:
+                self.present(tab)
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] 主界面显示失败，退出让下次点击冷启动: {e}")
+                self.shutdown()
+                return
+
+
+def _run_gui(config_path, history_dir, reminders_log, import_trigger, restart_trigger, tab,
+             backend_pid=0, hidden_startup=False):
+    """在本进程主线程开原生窗口并阻塞。由 show()/prewarm() 拉起的子进程执行。"""
+    # 单实例守卫:托盘双击/预热与点击并发时可能拉起多个 UI 子进程,pywebview 建窗要几百 ms,
+    # 窗真正出现前还查不到窗口,靠进程侧兜底:已有实例就唤醒它、前置,然后本进程退出。
     from saymore.win.single_instance import acquire
-    import hashlib
     global _UI_LOCK
-    # 不能用内置 hash():PYTHONHASHSEED 随机,两个子进程会得出不同值 → 各自拿到"不同"的锁 → 双开。
-    tag = hashlib.md5(str(Path(config_path).parent).encode("utf-8")).hexdigest()[:12]
-    _UI_LOCK = acquire(f"Saymore.MainWindow.{tag}")
+    _UI_LOCK = acquire(f"Saymore.MainWindow.{ui_tag(config_path)}")
     if _UI_LOCK is None:
-        _focus_existing_wait(5.0)
+        focus_existing_wait(config_path, 5.0, tab)
         return
 
     import webview
 
-    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    cfg = _read_cfg(config_path)
     cfg_dir = Path(config_path).parent
-    # 开机自启的真源是注册表 HKCU\...\Run 项：以它为准覆盖 config 的值，
-    # 避免用户在任务管理器/设置里关掉后界面仍显示"开"
-    cfg["autostart"] = autostart.is_enabled()
+    # 预热进程也要能被 pid 找到；是否"打开"仍按可见窗口判定（见 ui_window.is_open）
+    write_pid(config_path)
     api = _Api(config_path, import_trigger, restart_trigger, history_dir, reminders_log)
-    win = webview.create_window(_WIN_TITLE, html=_build_html(cfg, cfg_dir, history_dir, reminders_log, tab),
-                                js_api=api, width=900, height=660, min_size=(720, 500),
+    html = _PREWARM_HTML if hidden_startup else _build_html(
+        cfg, cfg_dir, history_dir, reminders_log, tab)
+    win = webview.create_window(_WIN_TITLE, html=html, js_api=api,
+                                width=900, height=660, min_size=(720, 500),
                                 frameless=True, easy_drag=False, background_color="#FFFFFF",
-                                on_top=True)
+                                on_top=False, hidden=hidden_startup)
     api._window = win
+    host = _WindowHost(win, api, config_path, history_dir, reminders_log, hidden_startup)
+    api._is_visible = lambda: host._visible
+    # 常驻开关关掉时保持旧行为：关窗即销毁进程
+    api._hide = host.hide if cfg.get("main_window_warm", True) else None
+    win.events.loaded += host.on_loaded
+    win.events.shown += host.on_shown
 
     def _on_closing():
-        # 拦所有关闭途径（自绘 X、Alt+F4、任务栏关闭），转给页面 close_() 走统一的"托盘提示+延迟关"
-        # 流程；api.close() 真正销毁时会把 allow_close 置 True，此时放行，不再拦第二次。
+        # 拦所有关闭途径（自绘 X、Alt+F4、任务栏关闭），转给页面 close_() 走统一的"托盘提示+隐藏"
+        # 流程。closing 事件在 UI 线程同步执行，这里不能同步 evaluate_js（它会等 UI 线程 → 死锁），
+        # 丢到后台线程；shutdown() 真正销毁时会把 allow_close 置 True，此时放行。
         if api.allow_close:
             return True
-        win.evaluate_js("close_()")
+
+        def _run_close_js():
+            try:
+                win.evaluate_js("close_()")
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] 关闭流程执行失败，直接隐藏: {e}")
+                host.hide()
+
+        threading.Thread(target=_run_close_js, daemon=True).start()
         return False
     win.events.closing += _on_closing
 
-    def _bring_to_front():
-        """建窗时前置并激活，随即恢复普通层级，让用户切换的窗口正常盖过来。"""
-        try:
-            win.show()
-        except Exception as e:
-            print(f"[warn] 主窗前置失败: {e}")
-        finally:
-            win.on_top = False
-    win.events.shown += _bring_to_front
+    event_handle = create_show_event(config_path)
+    threading.Thread(target=host.watch, args=(event_handle, backend_pid),
+                     daemon=True).start()
 
     from saymore.paths import PROJECT_ROOT
     ico = PROJECT_ROOT / "saymore.ico"
-    webview.start(icon=str(ico) if ico.exists() else None)
-
-
-_WIN_TITLE = "Saymore"
-
-
-def _focus_existing():
-    """已开着主界面就把它复原+前置，返回 True；没开返回 False（仅 Windows，纯 ctypes）。"""
-    if os.name != "nt":
-        return False
+    # WebView2 默认 private_mode=True，每次开窗都换一个临时用户目录，等于每次冷启动
+    # 浏览器内核（实测多约 0.25~0.4s）。设置窗口只渲染本地 HTML，用持久 profile 复用
+    # WebView2 的进程/GPU/字体缓存；目录放在 config 旁，跟安装目录一起卸载。
+    profile = cfg_dir / ".webview2"
     try:
-        import ctypes
-        user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, _WIN_TITLE)
-        if not hwnd:
-            return False
-        user32.ShowWindow(hwnd, 9)      # SW_RESTORE：最小化过就复原
-        # topmost 脉冲绕过 Windows 抢焦点保护,同 _bring_to_front
-        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13)
-        user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x13)
-        user32.SetForegroundWindow(hwnd)
-        return True
-    except Exception:
-        return False
+        webview.start(icon=str(ico) if ico.exists() else None,
+                      private_mode=False, storage_path=str(profile))
+    finally:
+        clear_pid(config_path)
+
+
+_WIN_TITLE = MAIN_WINDOW_TITLE
 
 
 def show(config_path, history_dir, reminders_log, import_trigger, restart_trigger, tab="settings"):
-    """拉起独立子进程显示主界面，立即返回（不阻塞调用线程）。后台线程可安全调用。
-    已开着一个就前置复用它，不再叠开新窗口。启动方式集中在 saymore.proc,
-    打包/开发环境用不同命令行(见 proc.py 顶注)——历史上"exe 假装是 python 解释器"
-    的老路径在 PyInstaller 下会产生进程病毒。"""
-    if _focus_existing():
+    """拉起/唤醒主界面，立即返回（不阻塞调用线程）。后台线程可安全调用。
+    已开着一个就前置复用它；关窗后进程常驻，发信号让它重建页面再显示，不再叠开新进程。
+    启动方式集中在 saymore.proc,打包/开发环境用不同命令行(见 proc.py 顶注)。"""
+    from saymore.win.ui_window import focus_when_visible, show_existing, show_trigger_path
+    if show_existing(config_path, tab):
+        threading.Thread(target=focus_when_visible, args=(config_path,), daemon=True).start()
         return
+    show_trigger_path(config_path).unlink(missing_ok=True)  # 清旧请求，本次 tab 由 argv 带过去
     from saymore.proc import spawn_ui_main
     spawn_ui_main(config_path, history_dir, reminders_log,
-                  import_trigger, restart_trigger, tab)
+                  import_trigger, restart_trigger, tab, backend_pid=os.getpid())
+    # 新进程建窗要几百 ms；从收到托盘点击的后端线程里等它可见再做 topmost 前置
+    threading.Thread(target=focus_when_visible, args=(config_path,), daemon=True).start()
+
+
+def prewarm(config_path, history_dir, reminders_log, import_trigger, restart_trigger):
+    """后端就绪后预热主界面：没有实例就拉起一个隐藏窗口，免掉第一次打开的 WebView2 冷启动。
+    窗口先加载空白占位页，不碰麦克风和设置页定时器；真正打开时才载入完整页面。"""
+    from saymore.win.ui_window import show_trigger_path, ui_process_alive
+    if ui_process_alive(config_path):
+        return
+    show_trigger_path(config_path).unlink(missing_ok=True)
+    from saymore.proc import spawn_ui_main
+    spawn_ui_main(config_path, history_dir, reminders_log,
+                  import_trigger, restart_trigger, "settings",
+                  backend_pid=os.getpid(), hidden=True)
 
 
 _HTML = r"""<!doctype html>
@@ -634,13 +816,12 @@ function whenApiReady(fn) {
 /* —— 设置 —— */
 const ps = document.getElementById('p-settings');
 /* 命令词：每词一个小方块（右上角叉删除）+ 末尾「+」方块（点它就地展开输入框，回车加词） */
-const chipState = {};  // key -> {label, words}，关窗前查一遍别让哪类指令词被删光
 const originalValues = {};  // key -> 打开设置窗口时的原值，用于判断改回原值后是否还需要重启
+const wordlistRefs = {};    // key -> {ta, upd, flush}，常驻窗口重新显示时刷新词表内容
 const noRestartKeys = new Set(['autostart']);  // wordlist 等实时生效的键，跳过重启提示（必须先声明，buildWordlist 用得到）
 function buildChips(row, f) {
-  const single = !!(f.options && f.options.single);  // 唤醒词等：只保留一个方块，加新词即替换
+  const single = !!(f.options && f.options.single);  // 单值字段：只保留一个方块，加新词即替换
   const words = (f.value || []).slice();
-  chipState[f.key] = {label: f.label, words};
   originalValues[f.key] = words.join('\n');
   const box = document.createElement('div'); box.className = 'chip-box';
   row.appendChild(box);
@@ -656,7 +837,7 @@ function buildChips(row, f) {
     });
     const plus = document.createElement('div');
     plus.className = 'chip chip-plus'; plus.textContent = '+';
-    plus.title = single ? '输入唤醒词（替换现有）' : '添加命令词';
+    plus.title = single ? '输入新值（替换现有）' : '添加命令词';
     plus.onclick = () => openEditor(plus);
     box.appendChild(plus);
   }
@@ -679,7 +860,7 @@ function buildChips(row, f) {
   function openEditor(plus) {
     const wrap = document.createElement('div'); wrap.className = 'chip chip-edit';
     const inp = document.createElement('input'); inp.type = 'text';
-    inp.placeholder = single ? '输入唤醒词…' : '输入命令词…';
+    inp.placeholder = single ? '输入新值…' : '输入命令词…';
     wrap.appendChild(inp);
     plus.replaceWith(wrap); inp.focus();
     let done = false;
@@ -709,6 +890,7 @@ function buildWordlist(row, f) {
   ta.className = 'wordlist'; ta.spellcheck = false;
   ta.placeholder = '每行一个词，例如：\nprompt engineering\nclaude code\n量子计算';
   ta.value = words.join('\n');
+  ta.dataset.loaded = ta.value;  // 最近一次从文件读入/成功保存的内容，用于判断本地是否有未保存改动
   const meta = document.createElement('div'); meta.className = 'wl-meta';
   const count = document.createElement('span');
   const hint = document.createElement('span'); hint.textContent = '实时保存';
@@ -720,8 +902,10 @@ function buildWordlist(row, f) {
   meta.appendChild(count); meta.appendChild(hint);
   row.appendChild(ta); row.appendChild(meta);
   const persist = () => window.pywebview.api.save({[f.key]: ta.value}).then(r => {
+    if (r.ok) ta.dataset.loaded = ta.value;
     toast(r); if (r.ok) checkDirty(f.key, ta.value.split('\n').filter(x => x.trim()).join('\n'));
   }).catch(() => toast({ok: false, msg: '保存失败：桥接未就绪'}));
+  wordlistRefs[f.key] = {ta, upd, flush: persist};
   let timer = null;
   ta.addEventListener('input', () => {
     upd();
@@ -731,7 +915,7 @@ function buildWordlist(row, f) {
 }
 
 /* 麦克风：绿电平条 + 设备下拉。选完实时保存（重启生效），电平表跟着切设备重启 */
-const micState = {pollTimer: null, peakLeft: 0, peakDecay: null};
+const micState = {pollTimer: null, peakLeft: 0, peakDecay: null, resume: null};
 function buildMic(row, f) {
   const cur = String(f.value || '');
   originalValues[f.key] = cur;
@@ -810,6 +994,9 @@ function buildMic(row, f) {
       });
     }, 80);
   }
+
+  // 常驻窗口关窗时会停掉探针和轮询；重新显示时由 __onShow 调这里恢复
+  micState.resume = () => { applyDevice(); startPolling(); };
 }
 
 function renderCategories(host, cats) {
@@ -891,17 +1078,7 @@ function checkDirty(key, val) {
   document.getElementById('restartBar').classList.toggle('show', dirty);
 }
 function restartNow() {
-  const bad = emptyChipField();
-  if (bad) { blockClose(bad); return; }
   window.pywebview.api.restart().then(() => { dirty = false; close_(); });
-}
-function emptyChipField() {
-  for (const key in chipState) { if (chipState[key].words.length === 0) return chipState[key]; }
-  return null;
-}
-function blockClose(field) {
-  activate('settings');
-  toast({ok: false, msg: `「${field.label}」至少保留一个词，请先添加再关闭`});
 }
 
 /* —— 历史记录 —— */
@@ -910,7 +1087,9 @@ const seg = document.createElement('div'); seg.className = 'seg';
 seg.innerHTML = '<button data-k="voice" class="on">语音输入</button><button data-k="reminder">提醒变更</button>';
 ph.appendChild(seg);
 const list = document.createElement('div'); ph.appendChild(list);
+let histKind = 'voice';
 function renderHistory(kind) {
+  histKind = kind;
   seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === kind));
   list.innerHTML = '';
   const rows = kind === 'voice' ? DATA.history.voice : DATA.history.reminder;
@@ -1168,11 +1347,70 @@ renderRuntime(DATA.runtime);
 
 activate(DATA.tab);
 
+/* —— 常驻窗口重新显示 ——
+   页面只在第一次显示时载入，之后不整页重载（避免拆掉未完成的 JS 桥接调用），
+   由 __onShow() 增量刷新会变化的数据：历史、运行环境、词表、开机自启，并恢复探针/定时器。 */
+function refreshHistory() {
+  window.pywebview.api.load_history().then(r => {
+    if (!r || !r.ok) return;
+    DATA.history.voice = r.voice || [];
+    DATA.history.reminder = r.reminder || [];
+    renderHistory(histKind);
+  }).catch(() => {});
+}
+function refreshRuntime() {
+  window.pywebview.api.runtime_scan().then(r => {
+    if (r && r.ok) renderRuntime(r.runtime);
+  }).catch(() => {});
+}
+function refreshWordlists() {
+  window.pywebview.api.load_wordlists().then(r => {
+    if (!r || !r.ok) return;
+    Object.keys(wordlistRefs).forEach(k => {
+      const ref = wordlistRefs[k];
+      const words = (r.lists || {})[k];
+      if (!Array.isArray(words) || document.activeElement === ref.ta) return;
+      // 用户本地改过还没保存的值优先，别被外部文件覆盖
+      if (ref.ta.value !== ref.ta.dataset.loaded) return;
+      const text = words.join('\n');
+      ref.ta.value = text;
+      ref.ta.dataset.loaded = text;
+      ref.upd();
+    });
+  }).catch(() => {});
+}
+function refreshAutostart() {
+  const box = document.querySelector('[data-key="autostart"] input');
+  if (!box) return;
+  window.pywebview.api.read_autostart().then(r => {
+    if (!r || !r.ok) return;
+    box.checked = !!r.value;
+    originalValues.autostart = !!r.value;  // 与真实状态对齐，别误报"需重启"
+  }).catch(() => {});
+}
+function __onShow(tab) {
+  if (tab) activate(tab);
+  refreshHistory();
+  refreshRuntime();
+  refreshWordlists();
+  refreshAutostart();
+  if (window.__updResume) window.__updResume();
+  if (micState.resume) micState.resume();
+}
+window.__onShow = __onShow;
+
+/* 关窗只隐藏不退出：先把页面里的定时器停掉、未保存的词表立即落盘，
+   别让隐藏窗口还在轮询麦克风/下载/更新。下次显示由 __onShow() 恢复。 */
+function __suspend() {
+  Object.keys(wordlistRefs).forEach(k => wordlistRefs[k].flush());
+  if (micState.pollTimer) { clearInterval(micState.pollTimer); micState.pollTimer = null; }
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (window.__updTimer) { clearInterval(window.__updTimer); window.__updTimer = null; }
+}
 function close_() {
-  const bad = emptyChipField();
-  if (bad) { blockClose(bad); return; }
   // 关窗不等于退出程序（后台仍在托盘运行）——提示走系统托盘气泡（见 api.close），这里不弹
   // 窗口内提示：窗口马上就没了，用户根本看不到。
+  __suspend();
   if (dirty) {
     dirty = false;  // 别在 api.restart 的 promise 落地前被再点一次触发第二回
     window.pywebview.api.restart().finally(() => window.pywebview.api.close());
@@ -1188,16 +1426,28 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') close_(); })
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 6:  # 由 show() 拉起：config, history_dir, reminders_log, import_trigger, restart_trigger, tab
-        _run_gui(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6])
+    # 由 show()/prewarm() 拉起：config, history_dir, reminders_log, import_trigger,
+    # restart_trigger, tab[, backend_pid, hidden]；无参=自检，不起 GUI。
+    if len(sys.argv) > 6:
+        backend_pid = 0
+        hidden = False
+        if len(sys.argv) > 7:
+            try:
+                backend_pid = int(sys.argv[7])
+            except ValueError:
+                backend_pid = 0
+        if len(sys.argv) > 8:
+            hidden = sys.argv[8] == "1"
+        _run_gui(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5],
+                 sys.argv[6], backend_pid, hidden)
         sys.exit(0)
 
     # 无参 = 自检：HTML 内嵌与数据拼装（不起 GUI）
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         cf = Path(td) / "config.json"
-        cf.write_text('{"wake_words":["你好"],"send_words":["发送"]}', encoding="utf-8")
+        cf.write_text('{"ptt_key":"f8","send_words":["发送"]}', encoding="utf-8")
         html = _build_html(json.loads(cf.read_text(encoding="utf-8")), td, td,
                            Path(td) / "reminders_log.jsonl", "history")
-        assert "__DATA__" not in html and "你好" in html and '"tab": "history"' in html
+        assert "__DATA__" not in html and "f8" in html and '"tab": "history"' in html
     print("main_window 自检通过")

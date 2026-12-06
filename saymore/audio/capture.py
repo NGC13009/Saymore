@@ -1,10 +1,9 @@
-"""麦克风采集与切句 + 语音唤醒前端。
+"""麦克风采集与切句。
 
-Recorder 常驻采集、按静音/VAD 切句，每句回调 on_segment(在 PortAudio 线程，只入队)。
-build_vad 造 Silero VAD、build_keyword_spotter 造 sherpa-onnx KWS 唤醒器。
-从 voice_input.py 拆出——参数由主程序传入，路径解析复用 paths._resolve。
+Recorder 只在按住说话期间打开音频流，按静音/VAD 切句，每句回调 on_segment
+(在 PortAudio 线程，只入队)；松开按键后 stop() 关闭麦克风。
+build_vad 造 Silero VAD。参数由主程序传入，路径解析复用 paths._resolve。
 """
-import re
 import sys
 
 import numpy as np
@@ -14,11 +13,12 @@ from saymore.paths import _resolve
 
 
 class Recorder:
-    """常驻采集麦克风音频，并按静音停顿切句。
+    """按住说话期间采集麦克风音频，并按静音停顿切句。
 
     每检测到一段满足时长的语音后跟随足够长的静音，就调用 on_segment(audio)
     把这一句交出去（在 PortAudio 回调线程，必须轻量，只入队不做转写）。
-    stop()（退出程序时）把缓冲里剩余的语音作为最后一句补发。
+    start() 打开音频流，stop() 关闭并释放麦克风，同时把缓冲里剩余的语音作为
+    最后一句补发。
     """
 
     def __init__(self, sample_rate, on_segment, silence_rms, silence_seconds, min_segment_seconds,
@@ -26,8 +26,8 @@ class Recorder:
         self.sample_rate = sample_rate
         self.device = device  # None=系统默认；否则按名字匹配（不匹配则退默认）
         self.on_segment = on_segment
-        self.on_block = on_block   # 每个原始音频块都回调一次（待唤醒时喂给 KWS）
-        self.on_speech = on_speech # 检测到说话声时回调（用于刷新休眠倒计时，避免长句中途休眠）
+        self.on_block = on_block   # 每个原始音频块都回调一次（用于记录音量波形）
+        self.on_speech = on_speech # 检测到说话声时回调（用于面板/悬浮窗状态）
         self.silence_rms = silence_rms
         self.silence_samples = int(silence_seconds * sample_rate)
         self.min_samples = int(min_segment_seconds * sample_rate)
@@ -38,7 +38,6 @@ class Recorder:
         self._reset_buf()
 
     def _reset_buf(self):
-        self._discard_pending = False
         # RMS 回退路径的状态
         self._buf = []
         self._buf_len = 0
@@ -55,9 +54,6 @@ class Recorder:
         block = indata[:, 0].copy()
         if block.size == 0:
             return
-        if self._discard_pending:
-            # 别的线程请求丢弃缓冲（唤醒瞬间），在本线程里执行，见 discard_current
-            self._reset_buf()
         if self.on_block is not None:
             self.on_block(block)
 
@@ -66,7 +62,7 @@ class Recorder:
             # 抖一两下不会归零静音倒计时。直接吐"完整语音段"给我们，不用自己管切句。
             self.vad.accept_waveform(block)
             detecting = self.vad.is_speech_detected()
-            # 起说边沿（False→True）：刷休眠倒计时
+            # 起说边沿（False→True）：刷新活动状态
             if detecting and not self._was_detecting and self.on_speech is not None:
                 self.on_speech()
             self._was_detecting = detecting
@@ -108,16 +104,6 @@ class Recorder:
         self._trailing_silence = 0
         self._has_speech = False
         self.on_segment(seg)
-
-    def discard_current(self):
-        """丢弃当前累积的缓冲（唤醒瞬间调用，避免把唤醒词本身当正文转写）。
-
-        只置旗标，真正的清空推迟到下一个音频块、在 PortAudio 回调线程里做。
-        原因：本方法由 KWS 线程调用，而 sherpa-onnx 的 VoiceActivityDetector
-        不是线程安全的——跨线程 vad.reset() 会和回调里正在跑的 accept_waveform
-        撞车，弄坏内部环形缓冲，偶发 `ValueError: vector too long` 弹窗。
-        """
-        self._discard_pending = True
 
     def start(self):
         self._reset_buf()
@@ -203,108 +189,3 @@ def build_vad(cfg):
     except Exception as e:
         print(f"[warn] 加载 Silero VAD 失败，回退到 RMS：{e}")
         return None
-
-
-def normalize_wake_word(w):
-    """中英混合模型要求：英文须大写、且英文与中文之间用空格分隔。
-    把用户随手写的 'Hi小发' 规整成 'HI 小发'，避免静默生成空关键词。"""
-    w = re.sub(r"[A-Za-z]+", lambda m: m.group(0).upper(), w.strip())
-    w = re.sub(r"(?<=[A-Z0-9])(?=[一-鿿])", " ", w)
-    w = re.sub(r"(?<=[一-鿿])(?=[A-Z0-9])", " ", w)
-    return re.sub(r"\s+", " ", w)
-
-
-def build_keyword_spotter(cfg, wake_words):
-    """加载 sherpa-onnx KWS 模型，并据 wake_words 生成关键词文件。返回 spotter 或 None。"""
-    import sherpa_onnx  # 延迟导入：未装/未启用时不影响主流程
-
-    kdir = _resolve(cfg["kws_model_dir"])
-    if not kdir.exists():
-        print(f"[warn] KWS 模型目录不存在: {kdir}，无法语音唤醒。下载方式见 README。")
-        return None
-
-    def pick(pattern):
-        # 优先选 int8 量化文件（更快），其次普通；取第一个匹配
-        files = sorted(kdir.glob(pattern), key=lambda p: ("int8" not in p.name, p.name))
-        return str(files[0]) if files else None
-
-    encoder, decoder, joiner = pick("encoder*.onnx"), pick("decoder*.onnx"), pick("joiner*.onnx")
-    tokens = kdir / "tokens.txt"
-    if not (encoder and decoder and joiner and tokens.exists()):
-        print(f"[warn] KWS 模型文件不全（需 encoder/decoder/joiner*.onnx + tokens.txt）于 {kdir}")
-        return None
-
-    # 用自带 CLI 把中文唤醒词转成拼音 token 关键词文件（零训练，改 wake_words 即生效）。
-    # sherpa_onnx.cli.cli 是个 click group,直接在本进程内调 text2token 子命令,
-    # 省掉 subprocess——打包后 sys.executable 是 Saymore.exe,`-c "..."` 会被
-    # PyInstaller bootloader 无视、误启一个完整语音后端(进程病毒的来源之一)。
-    raw = kdir / "keywords_raw.txt"
-    keywords_file = kdir / "keywords.txt"
-    norm_words = [normalize_wake_word(w) for w in wake_words if w.strip()]
-    raw.write_text("\n".join(norm_words) + "\n", encoding="utf-8")
-    args = ["text2token",
-            "--tokens", str(tokens),
-            "--tokens-type", cfg["kws_tokens_type"]]
-    if "phone" in cfg["kws_tokens_type"]:
-        # phone+ppinyin 需要英文词→音素的 lexicon（中英模型自带 en.phone）
-        lexicon = next(iter(kdir.glob("*.phone")), kdir / "lexicon.txt")
-        args += ["--lexicon", str(lexicon)]
-    args += [str(raw), str(keywords_file)]
-    gen_failed_msg = None
-    try:
-        from sherpa_onnx.cli import cli
-        cli.main(args=args, standalone_mode=False)
-    except Exception as e:  # noqa: BLE001 click 会抛 UsageError/SystemExit,也可能是模型异常
-        gen_failed_msg = str(e)
-        if not keywords_file.exists():
-            print(f"[error] 关键词生成失败且无现成文件，无法唤醒：{gen_failed_msg}\n"
-                  f"        请手动运行：sherpa-onnx-cli text2token --tokens {tokens} "
-                  f"--tokens-type {cfg['kws_tokens_type']} {raw} {keywords_file}")
-            return None
-        # 生成失败但磁盘上有旧 keywords.txt——先别急着"沿用"。下面统一做"标签比对"，
-        # 只有旧文件里的 @原词 恰好等于当前 wake_words 才算 OK；不等则响亮报错。
-        # (历史教训: sentencepiece 缺失导致 text2token 静默异常,老关键词一直被沿用,
-        # 用户在设置里改词看似生效实则永远不生效。见 saymore.spec 里 hidden imports 注释)
-
-    # 生成成功但内容为空：拼音/音素都没转出来（如英文词不在词典、或中英没分开），此时唤醒永不触发，必须报错
-    if not keywords_file.exists() or not keywords_file.read_text(encoding="utf-8").strip():
-        print(f"[error] 关键词文件为空，无法唤醒。检查 wake_words={norm_words}：英文须为词典内单词，"
-              f"中英之间留空格（如 'HI 小发'）。原始词={wake_words}")
-        return None
-    # 给每行关键词补 @原词 标签：默认 get_result() 只返回拼音 token，加标签后返回原词，便于区分多组唤醒词
-    try:
-        lines = [ln for ln in keywords_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if gen_failed_msg is None and len(lines) == len(norm_words):
-            # 只在"这轮真生成成功"时才补标签、覆盖写；失败沿用分支绝不再回写。
-            labeled = [ln if "@" in ln else f"{ln} @{w}" for ln, w in zip(lines, norm_words)]
-            keywords_file.write_text("\n".join(labeled) + "\n", encoding="utf-8")
-            lines = labeled
-    except OSError as e:
-        print(f"[warn] 关键词标签写入失败，多组唤醒词可能无法区分: {e}")
-
-    # 校验:磁盘上的 keywords.txt 里的 @原词 是否就是当前 wake_words。
-    # 一致 → 静默成功;不一致 → 响亮报错但**不 return None**,而是继续用旧词的 spotter——
-    # "改词没生效"是可以带病使用的软故障;"整个 spotter 建不出来"是硬故障,用户从"至少
-    # 默认词能应答"退化到"什么都不响应",反而更糟。教训:响亮 + 降级 > 响亮 + 瘫痪。
-    disk_labels = [ln.rsplit("@", 1)[1].strip() for ln in lines if "@" in ln]
-    if set(disk_labels) != set(norm_words):
-        hint = (f"pip install {gen_failed_msg.split(chr(39))[1]}"
-                if gen_failed_msg and "No module named" in gen_failed_msg and chr(39) in gen_failed_msg
-                else "按上面 text2token 命令手动生成 keywords.txt")
-        print(f"[error] 关键词生成失败,新的 wake_words={norm_words} 未能写入 keywords.txt,"
-              f"当前生效的仍是磁盘旧词={disk_labels}——说这些旧词才能唤醒!\n"
-              f"        生成异常: {gen_failed_msg or '未知'}\n"
-              f"        修复: {hint}。")
-    elif gen_failed_msg:
-        print(f"[warn] 关键词自动生成失败但磁盘旧文件与当前 wake_words 一致,沿用: {norm_words}。"
-              f"       生成异常: {gen_failed_msg}")
-    else:
-        print(f"[info] 已生成唤醒关键词: {norm_words}")
-
-    return sherpa_onnx.KeywordSpotter(
-        tokens=str(tokens),
-        encoder=encoder, decoder=decoder, joiner=joiner,
-        keywords_file=str(keywords_file),
-        keywords_threshold=cfg.get("kws_threshold", 0.25),
-        num_threads=1, provider="cpu",
-    )

@@ -18,6 +18,7 @@ from saymore.ui.capsule import (CapsuleText, Morph, default_position, draw_capsu
 from saymore.ui.capsule_toolbar import HEADER_HEIGHT, MIN_WIDTH, button_rects, draw_toolbar, hit_button
 import saymore.ui.tray as tray
 import saymore.ui.style as ui_style
+from saymore.win.ui_window import is_open
 from saymore.paths import CONFIG_PATH
 
 _ICON_PATH = CONFIG_PATH.parent / "saymore.ico"
@@ -90,13 +91,11 @@ def _get_cat_frames():
     SD = _OV_D * _OV_SS
     d = Path(__file__).parent / "assets"
 
-    def load(name, vstretch=1.0):
+    def load(name):
         im = Image.open(d / name).convert("RGBA")
         box = im.getbbox()  # 裁掉透明边
         if box:
             im = im.crop(box)
-        if vstretch != 1.0:  # 纵向微拉伸做"呼吸"第二帧
-            im = im.resize((im.width, int(im.height * vstretch)), Image.LANCZOS)
         return im
 
     def place(im, scale, baseline):
@@ -120,15 +119,10 @@ def _get_cat_frames():
         # 坐姿帧按"底部身宽"归一化 + 同一脚底基线 → 身体大小一致、不跳动
         sit = {"stand": load("stand_t.png"), "lookL": load("look_left_t.png"),
                "headdown": load("head_down_t.png"),
-               "blink": load("blink_t.png"), "ear_tilt": load("ear_back_v2_t.png"),
-               "mouth": load("mouth_open_t.png")}
+               "blink": load("blink_t.png"), "ear_tilt": load("ear_back_v2_t.png")}
         tgt = SD * 0.36  # 目标底部身宽
         f = {k: place(v, tgt / base_width(v), 0.86) for k, v in sit.items()}
         f["lookR"] = f["lookL"].transpose(Image.FLIP_LEFT_RIGHT)  # 看右=看左镜像
-        sl = load("sleep_t.png")
-        sleep_scale = (SD * 0.66) / max(sl.width, sl.height)  # 趴睡单独适配（不与坐姿同框）
-        f["sleep0"] = place(sl, sleep_scale, 0.80)
-        f["sleep1"] = place(load("sleep_t.png", vstretch=1.06), sleep_scale, 0.80)
         _CAT_FRAMES = f
     except Exception as e:
         print(f"[warn] 猫帧加载失败，退回纯进度环: {e}")
@@ -184,6 +178,45 @@ def _downloading_hint(runtime):
     return "运行环境未就绪：正在准备下载…"
 
 
+
+
+def overlay_should_show(state, now=None, editing=False):
+    """默认模式下悬浮窗只在语音输入相关阶段出现；常驻开关打开则始终显示。
+
+    除录音/识别/整理/发送外，还覆盖这些不能让用户看不到的状态：
+    未发送的缓存与红色告警、面板手改、发送后的点头动画、模型加载/运行环境下载、
+    以及主界面开着（打开设置页时也能看到猫）。状态全部来自 state，不碰窗口句柄，
+    方便单测。
+
+    语音输入阶段受 `overlay_show_at` 门控：录音开始后按 overlay_delay_seconds 延迟
+    露脸，确保窗口出现时麦克风已在采集，用户不会因为看到提示就抢先开口而漏字。"""
+    if state.get("overlay_always_visible"):
+        return True
+    if state.get("warming"):
+        return True
+    runtime = state.get("runtime") or {}
+    if runtime.get("ready") is False:
+        return True
+    if state.get("main_open"):
+        return True
+    now = time.time() if now is None else now
+    voice_active = (state.get("recording") or state.get("speaking")
+                    or state.get("status") == "transcribing")
+    if voice_active and now >= (state.get("overlay_show_at") or 0.0):
+        return True
+    if state.get("llm_busy") or state.get("panel_sending") or state.get("rbuf"):
+        return True
+    if editing:
+        return True
+    pbuf = state.get("panel")
+    if pbuf is not None and pbuf.text.strip():
+        return True
+    if now < (state.get("nod_until") or 0.0):
+        return True
+    warn = state.get("warn")
+    if warn and now < warn[1]:
+        return True
+    return False
 
 
 def run_overlay(state):
@@ -331,17 +364,31 @@ def run_overlay(state):
     _speaking = [False]
     _last_warn = [""]
     _timer_ms = [80]
+    _visible = [False]  # 当前窗口是否可见；默认隐藏，靠定时器轮询 state 决定何时出现
+
+    def set_interval(ms):
+        """改渲染轮询间隔；隐藏时放宽，减少无谓唤醒。"""
+        if ms != _timer_ms[0]:
+            u.SetTimer(hwnd, 1, ms, None)
+            _timer_ms[0] = ms
 
     def render():
         """渲染当前状态并通过 UpdateLayeredWindow 贴到屏幕（逐像素 alpha）。"""
         now = time.time()
+        if not overlay_should_show(state, now, glass.editing):
+            if _visible[0]:
+                glass.place(0, 0, False)  # 隐藏原生文字区，松开鼠标命中
+                u.ShowWindow(hwnd, 0)
+                _visible[0] = False
+            set_interval(120)  # 隐藏期只轮询状态，不画图也不重申置顶
+            return
         # 提醒模式下「正在识别 / 已识别待攒句」也算忙碌：从话音落就显示，填满识别那几秒的空等
         reminder_processing = state["mode"] == "reminder" and (
             state.get("rbuf") or state["status"] == "transcribing")
         busy = state.get("llm_busy") or reminder_processing
         warming = state.get("warming")
         # 运行环境未就绪（后台静默下载中）：视觉等价于"启动初始化中"——圆环纯色不动，猫静止。
-        # 只是面板里的 hint/warn 由下方分支覆盖成下载进度，让用户唤醒后看得懂。
+        # 只是面板里的 hint/warn 由下方分支覆盖成下载进度，让用户看得懂。
         runtime = state.get("runtime") or {}
         not_ready = runtime.get("ready") is False
         if not_ready:
@@ -352,12 +399,10 @@ def run_overlay(state):
             if warming:                                           # 冷启动中：完全静止，代表停止状态
                 cat = frames["stand"]
             else:
-                import saymore.tts as _tts_mod
-                if _tts_mod.playing:                              # TTS 播报中：张嘴↔闭嘴
-                    cat = frames["mouth" if int(now * 4) % 2 else "stand"]
-                elif busy:                                        # 调大模型/识别中：快速低头↔抬头
+                if busy:                                          # 调大模型/识别中：快速低头↔抬头
                     cat = frames["headdown" if int(now * 5) % 2 else "stand"]
-                elif state["status"] in ("awake", "transcribing"):
+                elif (state.get("recording") or state.get("speaking")
+                      or state["status"] in ("awake", "transcribing")):
                     lv = state["levels"][-6:]
                     if now < state.get("nod_until", 0):           # 执行命令：点头
                         cat = frames["headdown" if int(now * 4) % 2 else "stand"]
@@ -372,12 +417,8 @@ def run_overlay(state):
                             cat = frames["stand"]
                     else:                                         # 聆听待命：偶尔眨眼
                         cat = frames["blink"] if now % 4.0 < 0.12 else frames["stand"]
-                else:                                             # 休眠：趴下睡觉
-                    cat = frames["sleep1" if int(now * 1.1) % 2 else "sleep0"]
-        if state["mode"] == "sleep" and glass.editing:
-            # 编辑到一半就静默超时/说了休眠词进休眠：缓存已被 enter_sleep 清空，但编辑态若不
-            # 一并退出，update() 会因 self.editing 跳过刷新，面板就卡在编辑界面不随之隐藏。
-            glass.cancel_edit()
+                else:                                             # 空闲待命：坐着偶尔眨眼
+                    cat = frames["blink"] if now % 4.0 < 0.12 else frames["stand"]
         pbuf = state.get("panel")
         clean, raw, low_conf = pbuf.text_parts if pbuf is not None else ("", "", False)
         # 运行环境未就绪：面板只显示红色告警，正文/hint 全清空；用户去主界面「运行环境」tab 补齐
@@ -390,11 +431,11 @@ def run_overlay(state):
             hint = "正在发送…" if state.get("send_phase") == "sending" else "正在整理…"
         elif state["mode"] == "awake":
             if state.get("warming"):
-                elapsed = now - state.get("warming_start", now)
-                remain = max(0, 10 - int(elapsed))
-                hint = f"正在启动…剩余 {remain} 秒"
+                hint = f"正在加载模型{dots}"
             elif state.get("speaking"):
                 hint = f"正在说话{dots}"
+            elif state.get("recording"):
+                hint = "正在聆听…"
             elif state["status"] == "transcribing":
                 hint = f"正在识别{dots}"
             elif pbuf is not None and pbuf.cleaning_mode:
@@ -412,10 +453,6 @@ def run_overlay(state):
         if not_ready:
             hint = ""
             warn_text = _downloading_hint(runtime)
-        if state["mode"] == "sleep":
-            _folded[0] = False  # 收起只管本次唤醒；下次唤醒的启动提示等要照常弹出
-            glass.place(0, 0, False)
-            return
         if (state.get("speaking") and not _speaking[0]) or (warn_text and warn_text != _last_warn[0]):
             _folded[0] = False  # 收起后又开口说话/来了新警告：自动展开，别让新内容藏着
         _speaking[0], _last_warn[0] = bool(state.get("speaking")), warn_text
@@ -460,13 +497,14 @@ def run_overlay(state):
                 _buttons[0] = rects
         _last_img[0] = img
         blit(hwnd, img, wx, wy)
+        if not _visible[0]:
+            # 先画好首帧再显示，避免刚打开时闪一帧上一次的旧画面
+            u.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+            _visible[0] = True
         glass.place(wx + text_xy[0], wy + text_xy[1],
                     glass.present and expanded and not morph.moving)
         # Windows 定时器常为 15.6ms 粒度；请求 16ms 容易进位到约 31ms。
-        interval = 15 if morph.moving else 80
-        if interval != _timer_ms[0]:
-            u.SetTimer(hwnd, 1, interval, None)
-            _timer_ms[0] = interval
+        set_interval(15 if morph.moving else 80)
 
     def open_main():
         """拉起主界面（圆环右键菜单、托盘左键/菜单共用）。
@@ -509,7 +547,6 @@ def run_overlay(state):
     # 拖动状态：按下记起点(屏幕光标+当时窗口左上角)，移动时按增量挪窗，抬起落盘记住位置。
     _drag = {"on": False, "gx": 0, "gy": 0, "px": 0, "py": 0}
     _tray = [None]  # TrayIcon 实例（建窗后回填）；退出时移除，避免残留死图标
-    _visible = [True]  # 休眠时隐藏悬浮窗只留托盘图标，避免无事可做时还悬着一个圆环
 
     def save_pos(x, y):
         """保存窗口距工作区右下角的距离，换显示器/分辨率后仍保持相对位置。"""
@@ -622,19 +659,11 @@ def run_overlay(state):
                     _tray[0].remove()
                 glass.destroy()
                 u.DestroyWindow(hwnd)
-            elif state["mode"] == "sleep":
-                if _visible[0]:            # 休眠：隐藏悬浮窗，只留托盘图标
-                    render()  # 补渲染最后一帧：休眠后不再调用 render()，面板(glass)得靠这一帧才会跟着隐藏
-                    u.ShowWindow(hwnd, 0)  # SW_HIDE
-                    _visible[0] = False
             else:
-                if not _visible[0]:        # 唤醒：恢复悬浮窗显示
-                    u.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
-                    _visible[0] = True
                 # 重新置顶：WS_EX_TOPMOST 会被别的置顶窗/全屏抢掉，每帧重申一次
                 # HWND_TOPMOST=-1, SWP_NOSIZE|NOMOVE|NOACTIVATE=0x13
                 # 右键菜单开着/面板编辑中时跳过——否则圆环每 80ms 抢一次置顶，把菜单/面板盖回去
-                if not state.get("menu_open") and not state.get("panel_editing"):
+                if _visible[0] and not state.get("menu_open") and not state.get("panel_editing"):
                     u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x13)
                 render()
             return 0
@@ -696,11 +725,7 @@ def run_overlay(state):
     )
     glass.can_edit = lambda: not state.get("panel_sending")
     glass.u.SetWindowLongPtrW(glass.hwnd, -8, hwnd)  # 原生文字区归属外轮廓，置顶时不会互相覆盖
-    if state["mode"] == "sleep":       # 启动即处于休眠：直接不显示，避免先露一帧再隐藏的闪烁
-        _visible[0] = False
-    else:
-        render()
-        u.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+    render()  # 首帧自己决定显示还是隐藏
     u.SetTimer(hwnd, 1, _timer_ms[0], None)
 
     # 系统托盘常驻图标：左键/双击拉起主界面，右键弹与圆环同款菜单（主界面 / 退出）。还没初始化完时
@@ -716,11 +741,14 @@ def run_overlay(state):
     def tray_notice_watcher():
         """监视主界面(main_window.py)关窗时写来的提示文件，从真正的托盘图标弹系统气泡通知
         （不是窗口内提示——主界面已经关了，用户根本看不到）；顺带等后台初始化完，把 tooltip
-        改回正常文字。"""
+        改回正常文字；并轮询主界面是否开着，供悬浮窗在设置页打开时自动显示。"""
         trigger = CONFIG_PATH.parent / ".tray_notice"
         trigger.unlink(missing_ok=True)
         tip_reset = state.get("backend_ready", True)  # tooltip 是否已经是正常文字（无需再改）
         while not state["quit"]:
+            # 主界面是独立子进程：按它登记的 pid 找可见窗口，不能按标题（会误认同名窗口）。
+            # 0.3s 一次足够，没必要每帧枚举；隐藏/显示由 render() 下一帧接住。
+            state["main_open"] = is_open(CONFIG_PATH)
             if not tip_reset and state.get("backend_ready", True) and _tray[0] is not None:
                 _tray[0].set_tip(_TRAY_TIP)
                 tip_reset = True

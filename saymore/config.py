@@ -11,18 +11,18 @@ import saymore.ui.style as ui_style
 from saymore.paths import CONFIG_PATH, _resolve
 
 
+CONFIG_VERSION = 3
+
 DEFAULT_CONFIG = {
+    "config_version": CONFIG_VERSION,  # 配置结构版本；load_config 据此做一次性默认值迁移
     "autostart": False,       # 登录 Windows 时是否自动后台启动 Saymore（走任务计划程序，见 saymore/win/autostart.py）
-    "wake_words": ["小咪"],   # 唤醒词（可多个）；说中其一即进入聆听状态。建议 3-4 字且不常用
-    "sleep_after_seconds": 300,  # 唤醒后静默超过此秒数（默认 5 分钟）进入完整休眠：回到待唤醒并卸载模型释放内存/显存。最后 60s 悬浮窗显示倒计时
-    "kws_model_dir": "kws-model",       # sherpa-onnx KWS 模型目录（解压 release 得到，含 *.onnx + tokens.txt）
-    "kws_tokens_type": "phone+ppinyin", # 关键词转 token 方式：中英混合模型用 phone+ppinyin；纯中文 wenetspeech 模型用 ppinyin
-    "kws_threshold": 0.12,           # 唤醒灵敏度，越小越易触发（也越易误触）；0.12 偏远讲，官方默认 0.25
+    "ptt_key": "caps lock",   # 按住说话按键（caps lock / right alt / f8 / ctrl+space…）；只读监听，不注册系统热键
+    "ptt_hold_seconds": 0.3,  # 按住超过此秒数才打开麦克风开始录音；不足阈值直接忽略
     "llama_server_exe": "llama-cpp/llama-server.exe",  # llama.cpp 预编译 Vulkan 版 llama-server 路径
     "gguf_model": "models/Qwen3-ASR-1.7B-GGUF/Qwen3-ASR-1.7B-IQ4_NL.gguf",       # qwen_gguf: 主模型(LLM 解码器)。IQ4_NL(NormalFloat4)与训练 QLoRA nf4 码本对齐,训推一致
     "gguf_mmproj": "models/Qwen3-ASR-1.7B-GGUF/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", # qwen_gguf: 音频编码器
     "llama_port": 8901,          # qwen_gguf: llama-server 本地端口
-    "asr_min_confidence": 0.6,   # 置信度(生成 token 平均概率 0..1)低于此值视为没听清，播提示语丢弃不上屏；0=不启用
+    "asr_min_confidence": 0.6,   # 置信度(生成 token 平均概率 0..1)低于此值视为没听清，提示后丢弃不上屏；0=不启用
     "asr_zh_en_only": True,      # 只说中英文：丢弃误识别成日文假名/韩文的整句（绝不粘出日韩文）
     "language": "Chinese",       # 识别语言（Qwen 用英文语言名；留空/None=自动检测）
     "device": "auto",            # auto=启动时探测 vulkan-1.dll，有则用 GPU，无则回退 CPU；也可显式填 cuda / cpu
@@ -37,12 +37,12 @@ DEFAULT_CONFIG = {
     "min_speech_peak": 0.02,     # 整段峰值低于此值判为背景噪音；保留极低底噪过滤，同时接收远麦
     "paste": True,               # True=自动粘贴; False=仅复制到剪贴板
     "simplified": True,          # True=用 OpenCC 把繁体统一转成简体
-    "local_polish": True,        # True=回填前把攒的话过本地整理模型：走 llama-server+整理 LoRA
+    "local_polish": True,        # True=允许使用本地整理模型（手动整理也依赖它）：走 llama-server+整理 LoRA
+    "auto_polish": True,         # True=每次语音输入完成后先按 polish_mode 整理再自动发送；False=直接发送识别原文，手动整理仍可用
     "polish_mode": "小范围整理",  # 默认整理模式：小范围整理/深度整理/邮件整理/00后整理
     "polish_quiet_seconds": 10.0,   # 兼容旧配置，已停用自动整理计时
     "polish_min_confidence": 0.6,   # 整理置信度低于此值：面板里该段标红提示用户复核，不丢弃/不阻断回填
     "panel_low_conf_rgb": ui_style.PANEL_LOW_CONF_RGB,  # 整理置信度偏低：红色
-    "hear_cue_min_gap": 3.0,     # 每识别一句回一声"嗯/好"的最小间隔(秒)
     "save_audio": True,          # True=留存语音 wav+转写结果给端到端微调攒同分布数据
     "panel": True,               # True=识别句先进右下角半透明玻璃面板缓冲，可语音纠正后再整理回填输入框
     # 磨砂面板外观：默认值统一取自 ui_style 主题，配置可覆盖
@@ -54,8 +54,12 @@ DEFAULT_CONFIG = {
     "panel_max_h": 240,
     "overlay": True,             # True=屏幕显示录音状态小圆点
     "overlay_size_px": 48,       # 圆环标准逻辑直径；实际像素随当前显示器 DPI 自动换算
+    "overlay_always_visible": False,  # False=只在语音输入/加载/下载/主界面打开时显示；True=常驻显示猫猫球
+    "overlay_delay_seconds": 0.3,     # 录音开始后延迟多久才弹出悬浮窗：等麦克风真正开始采集再露面，避免用户照提示开口却漏掉首字
     "capsule_offset": None,      # 小圆拖动锚点；None 默认工作区右下角，卡片按周围空间展开
     "overlay_offset": None,      # 小圆窗距主屏工作区右下角 [右,下]；拖动后记住，换分辨率仍对齐
+    "main_window_warm": True,    # 主界面关窗后只隐藏、进程常驻，下次打开免 WebView2 冷启动（约多占 130MB 私有内存）
+    "main_window_prewarm": True, # 后端就绪后后台预热隐藏主界面，让开机后第一次打开也快
     # 无云端 LLM 配置：转写/四种整理/屏幕提词/历史热词全部走本地 llama-server + 多 LoRA
     "qwen_context_file": "terms.txt",
     "bias_max_terms": 150,       # 偏置词表总上限（含命令词）；优先级：命令词>屏幕热词>静态术语>历史热词
@@ -63,16 +67,16 @@ DEFAULT_CONFIG = {
     "static_bias_max_terms": 15, # 静态术语份额硬上限；历史热词无 cap，吃剩余
     "focus_window_title": "",    # 留空=通用：一律在当前前台窗口自动找输入框
     "focus_input_name": "",      # 仅当前台命中 focus_window_title 时才用 UIA 精确定位到此名字的输入控件
-    "send_words": ["发送", "提交"],       # 整句只说这些词之一时，不打字而是切回窗口回填/回车提交
-    "auto_enter": False,                   # 发送时是否自动按回车提交
-    "confirm_words": ["弹框确认", "确认弹框"],
-    "undo_words": ["回退", "撤销"],
-    "clear_words": ["清空", "清空重来"],
-    "polish_words": ["整理", "文本整理", "立即整理"],
-    "sleep_words": ["休眠", "睡觉"],
-    "quit_words": ["退出", "关闭程序"],
+    # 指令词默认全空：是否启用某一类指令由用户在设置里自行添加，程序不预置任何词
+    "send_words": [],        # 整句只说这些词之一时，不打字而是切回窗口回填/回车提交
+    "auto_enter": False,     # 发送时是否自动按回车提交
+    "confirm_words": [],
+    "undo_words": [],
+    "clear_words": [],
+    "polish_words": [],
+    "quit_words": [],
     "reminders_file": "reminders.json",  # 提醒数据存储路径（相对 _resolve）
-    "reminder_to_dictation_words": ["听写模式"],
+    "reminder_to_dictation_words": [],
 }
 
 SENTENCE_END = "。！？.!?…~"     # 已以这些标点结尾则不再补句号
@@ -81,10 +85,35 @@ SENTENCE_END = "。！？.!?…~"     # 已以这些标点结尾则不再补句�
 JA_KO_RE = re.compile(r"[぀-ヿ가-힣ᄀ-ᇿ㄰-㆏]")
 
 
+def _as_version(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _normalize_key(value):
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def _migrate(cfg, on_disk):
+    """一次性迁移旧版默认值。只改仍是旧默认的项，用户显式设置过的保留。"""
+    version = _as_version(on_disk.get("config_version", 1))
+    if version >= CONFIG_VERSION:
+        return
+    if version < 2 and _normalize_key(on_disk.get("ptt_key")) == "right alt":
+        cfg["ptt_key"] = DEFAULT_CONFIG["ptt_key"]
+    # v3: 早期版本默认 auto_enter=True，导致每句输入后都会多按一次回车；新默认改成 False。
+    # 旧配置里仍是 True 的视为沿用旧默认，一次性关掉；需要回车可在设置里重新打开。
+    if version < 3 and cfg.get("auto_enter") is True:
+        cfg["auto_enter"] = False
+    cfg["config_version"] = CONFIG_VERSION
+
+
 def load_config():
     """DEFAULT_CONFIG 是"种子"：首次或新增项时给默认值。启动即把缺失项补写进
     config.json，让它成为完整的单一配置真源。用户改过的键原样保留（cfg.update
-    覆盖在后），只补没有的。"""
+    覆盖在后），只补没有的；旧版默认值按 CONFIG_VERSION 做一次性迁移。"""
     cfg = dict(DEFAULT_CONFIG)
     on_disk = {}
     if CONFIG_PATH.exists():
@@ -94,6 +123,8 @@ def load_config():
         except Exception as e:
             print(f"[warn] 读取 config.json 失败，使用默认配置: {e}")
             return cfg  # 文件坏了别拿默认覆盖它，留着让用户/power user 自己修
-    if cfg != on_disk:  # 有缺失的默认项 → 补写回盘（用户值已在 cfg 里保留）
+    if on_disk:
+        _migrate(cfg, on_disk)
+    if cfg != on_disk:  # 有缺失的默认项/迁移项 → 补写回盘（用户值已在 cfg 里保留）
         CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     return cfg

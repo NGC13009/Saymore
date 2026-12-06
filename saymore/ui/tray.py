@@ -90,7 +90,7 @@ class TrayIcon:
         """wndproc 收到 MSG 时调用：低字为鼠标事件——左键/双击拉起主界面，右键弹菜单。
         双击在 Windows 下实际发出 LBUTTONUP→LBUTTONDBLCLK→LBUTTONUP 三个消息，
         全落在几十毫秒内；而主界面是 subprocess 起的独立进程，pywebview 起窗要几百毫秒，
-        _focus_existing() 的查重来不及生效，三次触发会叠开三个窗口。这里做去抖：
+        窗口查重来不及生效，三次触发会叠开三个窗口。这里做去抖：
         800ms 内只放行一次，从消息源头掐断，不依赖子进程窗口何时真正建好。"""
         event = lparam & 0xFFFF
         if event in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK, _NIN_BALLOONUSERCLICK):

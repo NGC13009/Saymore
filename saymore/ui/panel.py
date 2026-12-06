@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""右下角玻璃文字面板：识别句全部攒进缓冲、显示在半透明磨砂窗口里，不立刻粘贴，
-只有用户显式说"发送"才整体回填输入框——其余任何情况（攒多少字、静默多久、进休眠）
-都不自动回填，全留在缓存里等指令。仅发送或说“整理”时按所选模式
-对全文整理一次并冻结（四种模式一致），整理结果就摆在面板里供用户过目、双击手改；
-连续听写和停顿只缓存识别原文，不自动整理；整理只由“发送”收尾或显式整理命令触发。
+"""右下角玻璃文字面板：识别句全部攒进缓冲、显示在半透明磨砂窗口里。
+回填由调用方决定：主程序在每轮按住说话转写完成后自动调用 flush_all 发送，
+也保留说"发送"或点标题栏按钮的手动入口。flush_all(polish=...) 控制发送前
+是否按所选模式整理全文（四种模式一致）；整理结果摆在面板里供用户过目、
+双击手改。连续听写和停顿只缓存识别原文，不自动整理。
 
 - TextBuffer：命令触发整理 + 仅发送/flush_all 时回填。可单测。
 - GlassWindow：Win32 无边框分层窗口（WS_EX_LAYERED 整窗统一半透）+ 圆角，里面嵌一个
@@ -727,16 +727,17 @@ class TextBuffer:
             self.raw_segs.append(text)  # 只攒不回填；整理留给发送或显式命令
             self._needs_polish = True
 
-    def flush_all(self):
+    def flush_all(self, polish=True):
         """整体回填。返回是否真的发出去了：整块置信度不足时扣下不发、缓存原样留着（等下一轮
         整理或用户重说覆盖），不清空、不悄悄丢内容——调用方据此决定要不要按回车。
         没内容可发（面板本来就空）也算 True，不算"被拦下"，交给调用方按老规矩处理。
-        收尾走 _polish_pending：说"发送"时，这里对未整理的内容做全文整理。
+        polish=True 时收尾走 _polish_pending：对未整理的内容做全文整理；polish=False
+        时直接提交识别原文（自动发送关闭了「自动整理」的场景），手动整理仍可另行触发。
         只在有没整理过的新内容时才收尾;整理完用户又手改过的文本(落在 clean_text/frozen)
         不再重跑整理——用户既然亲手改了,就是最终版,别拿模型再翻一遍把用户改的字盖回去。"""
         with self._seg_lock:
             need = self._needs_polish
-        if need:
+        if need and polish:
             self._polish_pending()
         with self._seg_lock:
             clean, conf, raws = self.frozen + self.clean_text, self.clean_conf, self.raw_segs
@@ -746,7 +747,7 @@ class TextBuffer:
                 return False  # 置信度不足：不清空缓存，留给下一轮/用户重说覆盖
             self.frozen, self.clean_text, self.clean_conf, self.raw_segs = "", "", None, []
             self._needs_polish = False
-        self._commit(clean, raws)
+        self._commit(clean, raws, polish=polish)
         return True
 
     def undo(self):
@@ -807,21 +808,25 @@ class TextBuffer:
             low_conf = self.clean_conf is not None and self.clean_conf < self.min_confidence
             return "".join(self._committing) + self.frozen + self.clean_text, "".join(self.raw_segs), low_conf
 
-    def _commit(self, clean, raws):
-        """回填：已整理部分直接贴；raw 部分（整理没跟上/immediate 模式）现整理再贴。"""
+    def _commit(self, clean, raws, polish=True):
+        """回填：已整理部分直接贴；raw 部分（整理没跟上/immediate 模式）按 polish 决定
+        先整理再贴还是原样贴。"""
         with self._commit_lock:
             with self._seg_lock:
                 self._committing = [clean] + list(raws)
             try:
                 out = clean
                 if raws:
-                    with self._clean_lock:
-                        raw = "".join(raws)
-                        try:  # 失败兜底回原文，别丢话
-                            seg, _conf = self.polish(raw, self.polish_mode)
-                        except Exception:
-                            seg = raw
-                        out += (seg or raw)
+                    if not polish:
+                        out += "".join(raws)
+                    else:
+                        with self._clean_lock:
+                            raw = "".join(raws)
+                            try:  # 失败兜底回原文，别丢话
+                                seg, _conf = self.polish(raw, self.polish_mode)
+                            except Exception:
+                                seg = raw
+                            out += (seg or raw)
                 if out.strip():
                     self.paste(out)
             finally:

@@ -85,7 +85,13 @@ SNIPPET = r"""
     bar.style.display = forced ? 'none' : '';
     render(forced ? forceBox : bar, s, forced);
   }
-  whenApiReady(() => { tick(); setInterval(tick, 1000); });
+  function resume() {
+    if (window.__updTimer) return;
+    tick();
+    window.__updTimer = setInterval(tick, 1000);
+  }
+  window.__updResume = resume;  // 主界面常驻：关窗时 __suspend 清掉定时器，重新显示时恢复
+  whenApiReady(resume);
 })();
 </script>
 """

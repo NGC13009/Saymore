@@ -1,14 +1,13 @@
 """提醒模式总控——把整个提醒功能从 voice_input 主流程隔离出来。
 
-voice_input 只需：实例化 ReminderMode，在「命中第二唤醒词」「提醒模式下转写出一句」
-「退出/休眠」几个钩子处调用对应方法。对话历史、存储、后台调度都收在这里。
+主程序只需：实例化 ReminderMode，在「切进提醒模式」「提醒模式下转写出一句」
+「退出提醒」几个钩子处调用对应方法。对话历史、存储、后台调度都收在这里。
 """
 import threading
 import time
 from collections import deque
 from pathlib import Path
 
-import saymore.tts as tts
 import saymore.reminder.chat as reminder_chat
 from saymore.reminder.store import Reminders
 
@@ -55,11 +54,12 @@ class ReminderMode:
         # 变更流水落在提醒文件同目录的 reminders_log.jsonl，供主界面「历史记录」tab 展示
         self.store = Reminders(rp, log_path=str(Path(rp).with_name("reminders_log.jsonl")))
         self.asr = asr  # LlamaASR：提醒解析走本地 llama-server 的 reminder 人格（完全切本地，不联网）
+        self.on_say = None  # 可选回调(str)：原本要语音播报的内容，由主程序改成面板文字显示
         self.to_dictation_words = set(cfg.get("reminder_to_dictation_words", []))
         # 对话历史；状态真相在 reminders.json，故只留最近几轮接指代，退出即清空
         self.history = deque(maxlen=8)
         self.on_busy = None  # 可选回调(bool)：解析调用开始/结束时通知（悬浮窗显示"处理中"用）
-        # —— 催办（到点后循环播报直到用户应答）——
+        # —— 催办（到点后循环提示直到用户应答）——
         self.nag_cfg = {
             "templates": cfg.get("reminder_nag_templates", _DEFAULT_NAG_TEMPLATES),
             "ack_words": cfg.get("reminder_ack_words", _DEFAULT_ACK_WORDS),
@@ -71,10 +71,19 @@ class ReminderMode:
         self.on_nag_start = None      # 回调()：催办开始，让主程序唤醒进监听态接住"知道了"
         self.on_nag_stop = None       # 回调()：催办结束，让主程序回休眠（仅当是它唤醒的）
 
+    def _say(self, text):
+        """把"要说的话"交给主程序显示（程序已不再发任何语音）。"""
+        text = (text or "").strip()
+        if not text:
+            return
+        print(f"[提醒] {text}")
+        if self.on_say:
+            self.on_say(text)
+
     def greet(self):
         """进入提醒模式：清历史并打招呼。"""
         self.clear()
-        tts.speak("提醒模式，请说。")
+        self._say("提醒模式，请说。")
 
     def clear(self):
         """结束/重置一次对话：清空历史（状态真相在 reminders.json，历史只用来接指代）。"""
@@ -84,14 +93,13 @@ class ReminderMode:
         return cmd in self.to_dictation_words
 
     def handle_turn(self, text):
-        """提醒模式下处理一句话：交给本地 reminder 人格出 JSON、执行动作并 SAPI 播报回复。
-        （"好的，收到。"已在 voice_input 确认整轮说完、即将调模型时(flush)播，这里不再重复。）"""
+        """提醒模式下处理一句话：交给本地 reminder 人格出 JSON、执行动作并显示回复。"""
         say, _actions = self._run_turn(text)
-        tts.speak(say)
+        self._say(say)
 
     def _run_turn(self, text):
-        """交给本地 reminder 人格解析一轮文本、执行动作，返回 (要朗读的话, 已执行 actions)，
-        不朗读——由调用方决定要不要念（文件分块导入时只念最后的汇总，不必每块念一次）。"""
+        """交给本地 reminder 人格解析一轮文本、执行动作，返回 (要显示的话, 已执行 actions)，
+        不显示——由调用方决定要不要提示（文件分块导入时只提示最后的汇总，不必每块提示一次）。"""
         if self.asr is None:
             return "提醒模式需要本地语音引擎，请切换到 qwen_gguf 引擎。", []
         if self.on_busy:
@@ -110,17 +118,17 @@ class ReminderMode:
     def import_file(self, path):
         """从文件/图片抽出文字，滑动窗口重叠分块喂给 LLM 创建提醒（一次性塞全文会撑爆 4096
         上下文）。重叠切块不管文档怎么排版都安全，见 _chunk_overlap；重叠区可能被识别两次，
-        靠 reminder_chat._execute 按 (text, due) 去重。每块都调一次模型，但只在处理完后念
-        一次汇总，不然长文件导入会连续念好几句「好的」。"""
+        靠 reminder_chat._execute 按 (text, due) 去重。每块都调一次模型，但只在处理完后提示
+        一次汇总，不然长文件导入会连续提示好几句「好的」。"""
         import saymore.reminder.doc_import as doc_import  # 延迟导入：office/OCR 库没装也不影响其他功能
         try:
             text = doc_import.extract(path)
         except Exception as e:
             print(f"[warn] 文件抽取失败: {e}")
-            tts.speak("文件读取失败。")
+            self._say("文件读取失败。")
             return
         if not text.strip():
-            tts.speak("没从文件里读到内容。")
+            self._say("没从文件里读到内容。")
             return
         chunks = _chunk_overlap(text)
         print(f"[info] 已从 {path} 抽出 {len(text)} 字，分 {len(chunks)} 段交给提醒助手…")
@@ -130,9 +138,9 @@ class ReminderMode:
                       f"重复出现的内容别重复建），请据此帮我创建提醒（有多个时间点就建多条）：\n{chunk}")
             _say, actions = self._run_turn(prompt)
             added += sum(1 for a in actions if a.get("op") == "add")
-        tts.speak(f"文件导入完成，创建了{added}条提醒。" if added else "文件读完了，但没找到需要提醒的内容。")
+        self._say(f"文件导入完成，创建了{added}条提醒。" if added else "文件读完了，但没找到需要提醒的内容。")
 
-    # —— 催办：到点不是只播一遍，而是循环变着花样念，直到用户说"知道了" ——
+    # —— 催办：到点不是只提示一遍，而是循环变着花样提示，直到用户说"知道了" ——
 
     @property
     def nagging(self):
@@ -144,7 +152,7 @@ class ReminderMode:
         return any(w in t for w in self.nag_cfg["ack_words"])
 
     def _phrases_of(self, r):
-        """这条提醒到点要轮换念的话术：优先用 LLM 生成的语境化 phrases，没有就套通用模板。"""
+        """这条提醒到点要轮换提示的话术：优先用 LLM 生成的语境化 phrases，没有就套通用模板。"""
         p = r.get("phrases")
         return list(p) if p else [t.format(text=r["text"]) for t in self.nag_cfg["templates"]]
 
@@ -162,15 +170,15 @@ class ReminderMode:
         threading.Thread(target=self._nag_loop, args=(session,), daemon=True).start()
 
     def _nag_loop(self, session):
-        """循环播报：每隔 interval 秒念一轮，每条提醒按各自话术轮换，直到被停或达上限。"""
+        """循环提示：每隔 interval 秒提示一轮，每条提醒按各自话术轮换，直到被停或达上限。"""
         stop = session["stop"]
         i = 0
         while not stop.is_set() and i < self.nag_cfg["max_repeats"]:
             lines = [p[i % len(p)] for p in session["items"]]  # 每条取它自己的第 i 句话术
-            tts.speak("、".join(dict.fromkeys(lines)))  # 去重保序，多条一起念
+            self._say("、".join(dict.fromkeys(lines)))  # 去重保序，多条一起提示
             i += 1
             stop.wait(self.nag_cfg["interval"])
-        self.stop_nag(silent=True)  # 达上限（用户多半不在）也要清理回休眠
+        self.stop_nag(silent=True)  # 达上限（用户多半不在）也要清理催办状态
 
     def stop_nag(self, silent=False):
         """停止催办：用户应答(silent=False，回一声确认) 或 达上限(silent=True)。幂等。"""
@@ -181,12 +189,12 @@ class ReminderMode:
             self._nag = None
         session["stop"].set()
         if not silent:
-            threading.Thread(target=tts.speak, args=("好的，知道了。",), daemon=True).start()
+            self._say("好的，知道了。")
         if self.on_nag_stop:
             self.on_nag_stop()
 
     def start_watcher(self, should_stop):
-        """启动后台守护线程：每分钟检查到点提醒，有就开催办；休眠态也跑（纯 CPU）。
+        """启动后台守护线程：每分钟检查到点提醒，有就开催办；空闲时也跑（纯 CPU）。
         should_stop() 返回真时退出。"""
         def loop():
             while not should_stop():
@@ -204,10 +212,10 @@ class ReminderMode:
 def _selfcheck():
     import tempfile, time as _t
     spoken = []
-    tts.speak = lambda s: spoken.append(s)  # 拦截真实 SAPI 播报
     cfg = {"reminders_file": "x.json", "reminder_to_dictation_words": ["听写模式"],
            "reminder_nag_interval": 0.02, "reminder_nag_max_repeats": 3}
     rm = ReminderMode(cfg, lambda p: tempfile.gettempdir() + "/rm_self.json", asr=None)
+    rm.on_say = lambda s: spoken.append(s)  # 拦截原本要播报的内容
     ev = []
     rm.on_nag_start = lambda: ev.append("start")
     rm.on_nag_stop = lambda: ev.append("stop")
@@ -220,7 +228,7 @@ def _selfcheck():
     rm.stop_nag()
     assert not rm.nagging and ev[-1] == "stop"
     _t.sleep(0.1)
-    # 带语境话术：到点循环时按 phrases 轮换原样念；达上限自停（无应答场景）
+    # 带语境话术：到点循环时按 phrases 轮换原样提示；达上限自停（无应答场景）
     ev.clear(); spoken.clear()
     rm._fire([{"text": "睡觉", "phrases": ["该起床了", "起来啦", "醒醒"]}])
     _t.sleep(0.3)
@@ -240,7 +248,7 @@ def _selfcheck():
     short = "太短不用切"
     assert _chunk_overlap(short, size=100, overlap=30) == [short], "不超预算就别切"
 
-    # —— 文件导入：长文件分块喂模型，只在末尾念一次汇总，不逐块念；重叠区重复识别不重复建 ——
+    # —— 文件导入：长文件分块喂模型，只在末尾提示一次汇总，不逐块提示；重叠区重复识别不重复建 ——
     import saymore.reminder.doc_import as doc_import
     from datetime import datetime, timedelta
     calls = []
@@ -256,7 +264,7 @@ def _selfcheck():
     spoken.clear()
     rm.import_file("fake.txt")
     assert len(calls) > 1, "长文件该分成多块分别调模型"
-    assert len(spoken) == 1, f"导入完成只该念一次汇总，不该逐块念：{spoken}"
+    assert len(spoken) == 1, f"导入完成只该提示一次汇总，不该逐块提示：{spoken}"
     assert "创建了" in spoken[0] and str(len(calls)) in spoken[0]
     print("reminder_mode 自检通过。")
 
