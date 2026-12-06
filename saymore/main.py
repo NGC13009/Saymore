@@ -54,7 +54,7 @@ import saymore.ui.panel as panel
 import saymore.ui.style as ui_style
 from saymore.config import SENTENCE_END, JA_KO_RE, load_config
 from saymore.paths import CONFIG_PATH, _resolve
-from saymore import runtime_check
+from saymore import privacy, runtime_check
 from saymore.hotwords.learn import HotWords
 from saymore.hotwords.screen import ScreenContext, assemble_context, make_llm_extractor
 from saymore.reminder.mode import ReminderMode
@@ -142,6 +142,7 @@ def main():
         open_after_restart.unlink(missing_ok=True)
         open_on_start = True
     cfg = load_config()
+    privacy.configure(cfg.get("log_input_text", True))  # 关闭后日志里不再出现识别/整理原文
 
     # 按住说话参数：按键写错时退回 caps lock，避免整个后端起不来。
     ptt_key = str(cfg.get("ptt_key") or "caps lock").strip()
@@ -534,19 +535,19 @@ def main():
             print(f"[error] 转写失败: {e}")
             return None
         conf_s = f" 置信度 {conf:.3f}" if conf is not None else ""
-        print(f"   原始输出={text!r} [推理 {time.perf_counter()-_t0:.2f}s{conf_s}]{vram()}")
+        print(f"   原始输出={privacy.redact_repr(text)} [推理 {time.perf_counter()-_t0:.2f}s{conf_s}]{vram()}")
         # 非语音时模型易幻觉出孤立标点（如"！"）；无任何文字/数字则丢弃
         if not re.search(r"[\w一-鿿]", text):
-            print(f"（无有效语音，已忽略：{text!r}）")
+            print(f"（无有效语音，已忽略：{privacy.redact_repr(text)}）")
             return None
         # 只说中英文：整句被误识别成日文假名/韩文，丢弃（绝不粘出日韩文）
         if cfg.get("asr_zh_en_only", True) and JA_KO_RE.search(text):
-            print(f"（疑似误识别为日/韩文，已丢弃：{text!r}）")
+            print(f"（疑似误识别为日/韩文，已丢弃：{privacy.redact_repr(text)}）")
             return None
         # 置信度太低=大概率听岔了：请对方重说，别把猜的字上屏。
         # 催办监听态不提示（那本来就只认应答词，噪音低置信是常态，提示了反而吵）
         if conf is not None and conf < cfg.get("asr_min_confidence", 0.6):
-            print(f"（置信度 {conf:.3f} 低于阈值 {cfg.get('asr_min_confidence', 0.6)}，已丢弃：{text!r}）")
+            print(f"（置信度 {conf:.3f} 低于阈值 {cfg.get('asr_min_confidence', 0.6)}，已丢弃：{privacy.redact_repr(text)}）")
             if not reminder.nagging:
                 state["warn"] = ("没听清，麻烦再说一遍。", time.time() + 5)
             return None
@@ -684,7 +685,7 @@ def main():
         # 保险：长段整理后不到一半 → 多半是模型把口述内容当指令执行了（如"以X为标题写篇文章"
         # 只吐回标题），宁可不整理也别吞话。代价：改口删掉大段前文的正常整理也会被退回原文。
         if len(core) >= 30 and len(out.strip()) < len(core) * 0.5:
-            print(f"[warn] 整理结果过短（{len(core)}字→{len(out.strip())}字），疑似丢内容，退回原文: {out!r}")
+            print(f"[warn] 整理结果过短（{len(core)}字→{len(out.strip())}字），疑似丢内容，退回原文: {privacy.redact_repr(out)}")
             return text, None
         return out, conf
 

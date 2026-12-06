@@ -20,6 +20,7 @@ import pyperclip
 
 # import uiautomation 会现生成 UIA 包装写进 comtypes 缓存目录;每次 import 前确保它在(见 comtypes_cache)
 from saymore.win.comtypes_cache import ensure as _ensure_comtypes_gendir
+from saymore import privacy
 
 
 _FOCUS_READY = False
@@ -509,7 +510,7 @@ def output_text(text, paste, focus_title=None, focus_input=""):
         return
     if not paste:
         pyperclip.copy(text)
-        print(f"[done] 已复制到剪贴板: {text}")
+        print(f"[done] 已复制到剪贴板: {privacy.redact(text)}")
         return
     focus_window(focus_title, focus_input)
     old = ""
@@ -522,7 +523,7 @@ def output_text(text, paste, focus_title=None, focus_input=""):
     pyperclip.copy(text.replace("\r\n", "\n").replace("\n", "\r\n"))
     time.sleep(0.05)
     keyboard.send("ctrl+v")
-    print(f"[done] {text}")
+    print(f"[done] {privacy.redact(text)}")
     time.sleep(0.2)
     try:
         pyperclip.copy(old)  # 还原原剪贴板内容

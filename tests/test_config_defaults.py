@@ -122,6 +122,24 @@ class SaveAudioDefaultTest(unittest.TestCase):
             self.assertFalse(json.loads(config_path.read_text(encoding="utf-8"))["save_audio"])
 
 
+class LogInputTextDefaultTest(unittest.TestCase):
+    def test_log_input_text_is_on_by_default(self):
+        """默认保留识别原文，和之前的行为一致；需要隐私时再关闭。"""
+        self.assertTrue(DEFAULT_CONFIG["log_input_text"])
+
+    def test_old_config_without_key_gets_default_on(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(
+                json.dumps({"ptt_key": "caps lock", "config_version": 4}),
+                encoding="utf-8",
+            )
+            with patch("saymore.config.CONFIG_PATH", config_path):
+                cfg = load_config()
+            self.assertTrue(cfg["log_input_text"])
+            self.assertTrue(json.loads(config_path.read_text(encoding="utf-8"))["log_input_text"])
+
+
 class AutoSendDefaultTest(unittest.TestCase):
     def test_old_config_missing_auto_send_gets_default_on(self):
         """老配置没有 auto_send 时按默认开启补齐，升级前后行为一致。"""

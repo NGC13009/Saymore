@@ -48,6 +48,34 @@ class SaveAudioToggleTest(unittest.TestCase):
             self.assertTrue(json.loads(config_path.read_text(encoding="utf-8"))["save_audio"])
 
 
+class LogInputTextToggleTest(unittest.TestCase):
+    def test_default_is_on(self):
+        """默认和旧版一样，把识别原文写进日志，便于排查问题。"""
+        self.assertTrue(DEFAULT_CONFIG["log_input_text"])
+
+    def test_exposed_as_bool_reflecting_config(self):
+        """设置界面必须渲染出日志记录输入文本开关，且值来自 config。"""
+        for value in (True, False):
+            field = _field({"log_input_text": value}, "log_input_text")
+            self.assertIsNotNone(field)
+            self.assertEqual(field["type"], "bool")
+            self.assertEqual(field["value"], value)
+
+    def test_save_persists_toggle(self):
+        """关闭后写回 config.json，其他键原样保留。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(json.dumps({"ptt_key": "f8", "log_input_text": True}),
+                                   encoding="utf-8")
+            settings.save(config_path, {"log_input_text": False})
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertFalse(saved["log_input_text"])
+            self.assertEqual(saved["ptt_key"], "f8")
+
+            settings.save(config_path, {"log_input_text": True})
+            self.assertTrue(json.loads(config_path.read_text(encoding="utf-8"))["log_input_text"])
+
+
 class AutoSendToggleTest(unittest.TestCase):
     def test_default_is_on(self):
         """默认松手自动发送到光标，保持按住说话的自动化体验。"""

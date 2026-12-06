@@ -62,6 +62,7 @@ https://modelscope.cn/api/v1/models/frankzch/Qwen3-ASR-1.7B-GGUF/repo?Revision=m
 - 需要重启才生效的设置：关窗时 `dirty` → `api.restart()` + `api.close()`；后端 `_close_main_window()` 会结束 UI 进程，新后端不会再自动弹窗，下次点托盘是冷启动（和旧行为一致）。
 - 启动自动弹主界面只发生在 `first_run`（`.launch_count == 0`）。下载完模型自我重启那一趟由 `_auto_restart_when_ready()` 先写一次性标记 `.open_main_after_restart`，新进程读取并消费它。不要改回「前两次启动都弹」，正常重启两次会莫名其妙连续弹设置窗。
 - `start.ps1` 在拉起新后端前会关掉遗留的主界面子进程并清理 `.ui_main.pid`；`stop.ps1` 也会把 `saymore.ui.main_window` 一并停掉。常驻窗口虽有后端 pid 监视会自动退出，但硬杀/崩溃场景可能留下隐藏进程，启动前清理一次最稳，也避免「重开 start 看起来像又自动弹了设置窗」。
+- 日志脱敏开关 `log_input_text`（设置 → 通用设置 → 日志记录输入文本，**默认开启**）：`main()` 在 `load_config()` 后调 `privacy.configure(...)`，进程级全局状态；关闭后所有记录用户输入的位置必须走 `saymore/privacy.py` 的 `redact()` / `redact_repr()`，统一替换为一个 `*`（不按长度展开）。当前覆盖：`main.transcribe` 的原始输出/丢弃原因、`_run_polish` 的过短整理结果、`focus.output_text` 的复制/粘贴结果、`ReminderMode._say` 的回复、`audio_log.save` 写进 `asr_log.jsonl` 的 text。新增任何打印识别/整理/提醒内容的日志时都要走这个模块，别再直接写原文。该开关读写 config，改动重启生效。
 - 语音留存开关 `save_audio`（设置 → 通用设置 → 留存语音数据，**默认关闭**）：`transcribe()` 只有在开时才把 `(audio, sr, text, conf)` 攒进 `state["_seg_audio"]`，成功发送时 `flush_pending_audio()` 写 `logs/audio/YYYYMMDD/*.wav` + `asr_log.jsonl`；关闭后完全不落盘，也不建目录，已有旧文件不清理。约 1.9MB/分钟（16k/mono/16bit）。config_version 4 会把旧配置里自动补的 True 一次性迁成 False；用户在当前版本显式开启的值保留。别在别处绕过这个开关直接调 `audio_log.save()`。
 
 ## 绿色版打包
@@ -73,8 +74,10 @@ https://modelscope.cn/api/v1/models/frankzch/Qwen3-ASR-1.7B-GGUF/repo?Revision=m
 - 用户可见资源（`llama-cpp/`、`polish_lora/`、`silero_vad.onnx`、`saymore.ico`、`terms.txt`）由 `build.ps1` 复制到 `Saymore.exe` 同级，不要塞进 `_internal`；`saymore/paths.py` 的打包态 `PROJECT_ROOT` 就是 exe 目录。
 - 精简绿色版默认不带 `models/`：首启走 `runtime_check` → `downloader` 自动下载 1.5 GB 模型。`-IncludeModels` 可打完整离线版。验证完整链路时不要真复制模型，用 `New-Item -ItemType HardLink` 把 `models/` 两个 gguf 硬链接进 `dist\Saymore\models\...`，测完删掉链接即可；日志出现 `llama-server 就绪` 即通过。
 - `build.ps1` 含中文，必须保存为 **UTF-8 with BOM**；Windows PowerShell 5.1 会把无 BOM 的 UTF-8 当 ANSI 读，直接语法报错。用 `pwsh` 跑也一样要 BOM 才稳。
-- 压缩优先用 `7z a -tzip`（本机 `C:\Program Files\7-Zip\7z.exe`），没有则回退 `tar.exe -a -c -f`。产物在 `dist/Saymore-Portable-<版本>.zip`，同时写 `.sha256.txt`。当前 1.2.2 精简版约 520 MB 目录 / 264 MB zip。
+- 压缩优先用 `7z a -tzip -mcu=on`（本机 `C:\Program Files\7-Zip\7z.exe`），没有则回退 `tar.exe -a -c -f`。产物在 `dist/Saymore-Portable-<版本>.zip`，同时写 `.sha256.txt`。当前 1.2.3 精简版约 520 MB 目录 / 264 MB zip。
+- **`-mcu=on` 不能省**：7-Zip 默认按系统代码页存中文文件名且不置 UTF-8 标志，资源管理器解压出来的「使用说明.txt」会变成乱码。验证方法：`Expand-Archive` 到临时目录后看顶层文件名，中文正常才算过。
 - 发布前检查 zip 里没有 `config.json`、`logs/`、`.webview2/`、`models/*.part`、`typed_history`、`hotwords.*`；`build.ps1` 会在复制资源后清理这些，但换打包方式时要自己确认。
+- 冒烟测试会往 `dist\Saymore` 写 `config.json`、`logs/`、`.webview2/`、`comtypes_cache/` 和模型硬链接；测完必须把这些全部删掉再重打 zip，否则会把本机配置/日志带进发布包。
 
 ## 已知待确认项
 

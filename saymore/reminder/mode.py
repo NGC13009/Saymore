@@ -9,6 +9,7 @@ from collections import deque
 from pathlib import Path
 
 import saymore.reminder.chat as reminder_chat
+from saymore import privacy
 from saymore.reminder.store import Reminders
 
 # 催办默认值（config 没给时的兜底；正式默认在 voice_input.DEFAULT_CONFIG，方便用户改）
@@ -76,7 +77,7 @@ class ReminderMode:
         text = (text or "").strip()
         if not text:
             return
-        print(f"[提醒] {text}")
+        print(f"[提醒] {privacy.redact(text)}")
         if self.on_say:
             self.on_say(text)
 

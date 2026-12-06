@@ -45,6 +45,7 @@ DEFAULT_CONFIG = {
     "polish_min_confidence": 0.6,   # 整理置信度低于此值：面板里该段标红提示用户复核，不丢弃/不阻断回填
     "panel_low_conf_rgb": ui_style.PANEL_LOW_CONF_RGB,  # 整理置信度偏低：红色
     "save_audio": False,         # 默认关闭；True=留存语音 wav+转写结果给端到端微调攒同分布数据
+    "log_input_text": True,      # True=日志保留识别/整理的原文；False=日志里出现用户输入的位置统一显示 *
     "panel": True,               # True=识别句先进右下角半透明玻璃面板缓冲，可语音纠正后再整理回填输入框
     # 磨砂面板外观：默认值统一取自 ui_style 主题，配置可覆盖
     "panel_tint": ui_style.PANEL_TINT,

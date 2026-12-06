@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from saymore import privacy
 from saymore.paths import PROJECT_ROOT
 
 ROOT = PROJECT_ROOT / "logs" / "audio"
@@ -37,7 +38,8 @@ def save(audio, sr, text, conf=None):
             w.writeframes(pcm.tobytes())
         with (ROOT / "asr_log.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"ts": round(ts, 3), "wav": f"{day}/{name}",
-                                 "text": text, "conf": conf}, ensure_ascii=False) + "\n")
+                                 "text": privacy.redact(text), "conf": conf},
+                                ensure_ascii=False) + "\n")
     except Exception as e:  # noqa: BLE001
         print(f"[warn] 留存音频失败: {e}")
 
