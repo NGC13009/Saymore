@@ -20,41 +20,31 @@ from pathlib import Path
 # 选项(第 5 项)：select 用它列候选；list 可传 {"single": True} 表示只保留一个方块。
 CATEGORIES = [
     ("通用设置", "", [
-        ("autostart", "开机自启", "登录 Windows 时自动在后台启动 Saymore",
-         "bool", None),
-        ("save_audio", "留存语音数据",
-         "每次发送时把语音 wav 和转写文本存到 logs/audio，供以后优化识别模型；约 1.9MB/分钟，默认关闭。开启后才会写入，关闭后已存的旧文件不会自动删除",
-         "bool", None),
+        ("autostart", "开机自启", "登录 Windows 时自动在后台启动 Saymore", "bool", None),
+        ("save_audio", "留存语音数据", "每次发送时把语音 wav 和转写文本存到 logs/audio，供以后优化识别模型；约 1.9MB/分钟，默认关闭。开启后才会写入，关闭后已存的旧文件不会自动删除", "bool", None),
         ("log_input_text", "日志记录输入文本",
-         "开启时日志保留识别和整理的原文，便于排查问题；关闭后诊断日志和语音留存记录里的用户输入统一显示为 *，不再记录实际内容，已写入的历史日志不会自动清理。改动重启生效",
+         "开启时日志保留识别和整理的原文，便于排查问题；关闭后诊断日志和语音留存记录里的用户输入统一显示为 *，不再记录实际内容，已写入的历史日志不会自动清理。改动重启生效。注意，这个不是“历史记录”。这个是控制是否运行日志中存储用户输入的，通常是开发中分析用的。而左侧页面“历史记录”是给用户看的，这部分数据存储在 %USERNAME%/AppData/Roaming/Saymore/typed_history/ 下面，不受到此处控制，始终存储（一般用于提取热词）。",
          "bool", None),
-        ("overlay_always_visible", "常驻显示猫猫球",
-         "关闭时只在录音、识别、整理、发送过程中出现，发送完成即隐藏；开启后始终显示",
-         "bool", None),
-        ("overlay_delay_seconds", "悬浮窗延迟（秒）",
-         "录音开始后延迟这么久才弹出猫猫球，等麦克风真正开始采集；设为 0 则立即可见",
-         "float", None),
+        ("overlay_always_visible", "常驻显示猫猫球", "关闭时只在录音、识别、整理、发送过程中出现，发送完成即隐藏；开启后始终显示", "bool", None),
+        ("overlay_delay_seconds", "悬浮窗延迟（秒）", "录音开始后延迟这么久才弹出猫猫球，等麦克风真正开始采集；设为 0 则立即可见", "float", None),
         ("input_device", "麦克风", "系统里所有输入设备都在下拉里，选完对着绿条说两句能跳就是选对了；改动重启生效", "mic", None),
-        ("device", "计算设备", "语音识别 + 文本整理都用这个跑（同一个本地模型进程）", "select",
-         [("cuda", "GPU", "显卡加速，速度快,推荐"),
-          ("cpu", "CPU", "纯 CPU 推理，不挑显卡但会变慢，具体幅度因 CPU 型号而异")]),
+        ("device", "计算设备", "语音识别 + 文本整理都用这个跑（同一个本地模型进程）", "select", [("cuda", "GPU", "显卡加速，速度快,推荐"), ("cpu", "CPU", "纯 CPU 推理，不挑显卡但会变慢，具体幅度因 CPU 型号而异")]),
         ("ptt_key", "按住说话按键", "按住此键超过阈值后开始录音，松开停止。默认 caps lock，长按录音后会还原大写锁定；也可填 right alt / f8 / ctrl+space", "text", None),
         ("ptt_hold_seconds", "长按阈值（秒）", "按下并保持超过这个时长才算有效录音；太短就松开不会打开麦克风", "float", None),
         ("quit_words", "退出词", "退出应用程序", "list", None),
     ]),
     ("语音输入", "", [
-        ("auto_send", "自动发送到光标",
-         "松开按键说完后，自动把文字发送到光标所在的输入框；关闭则只攒在猫猫球面板里，等你说发送指令词或点标题栏发送按钮",
-         "bool", None),
+        ("auto_send", "自动发送到光标", "松开按键说完后，自动把文字发送到光标所在的输入框；关闭则只攒在猫猫球面板里，等你说发送指令词或点标题栏发送按钮", "bool", None),
         ("auto_polish", "自动整理", "每次发送前，先用本地模型整理全文再发送；关闭则直接把识别原文发送，手动整理仍然可用", "bool", None),
-        ("polish_mode", "整理模式", "自动整理或手动整理时使用的风格", "select",
-         [("小范围整理", "轻度整理", "仅对原文做小幅度的改动，尽量保持原意"),
-          ("深度整理", "深度整理", "对全文重排、润色，转为书面化风格"),
-          ("邮件整理", "邮件整理", "整成得体的邮件格式"),
-          ("00后整理", "00后整理", "改成年轻化网感语气")]),
-        ("send_words", "发送指令词", "手动触发发送；开启「自动发送到光标」时正常情况下说完会自动发送，关闭后用它把面板里的文字发送到光标处，也可用于发送失败后补发", "list",
-         {"toggle": {"key": "auto_enter", "label": "自动回车",
-                     "desc": "关闭，则只把缓存下来的文字放入光标所在的输入框，不按回车提交"}}),
+        ("polish_mode", "整理模式", "自动整理或手动整理时使用的风格", "select", [("小范围整理", "轻度整理", "仅对原文做小幅度的改动，尽量保持原意"), ("深度整理", "深度整理", "对全文重排、润色，转为书面化风格"), ("邮件整理", "邮件整理", "整成得体的邮件格式"),
+                                                              ("00后整理", "00后整理", "改成年轻化网感语气")]),
+        ("send_words", "发送指令词", "手动触发发送；开启「自动发送到光标」时正常情况下说完会自动发送，关闭后用它把面板里的文字发送到光标处，也可用于发送失败后补发", "list", {
+            "toggle": {
+                "key": "auto_enter",
+                "label": "自动回车",
+                "desc": "关闭，则只把缓存下来的文字放入光标所在的输入框，不按回车提交"
+            }
+        }),
         ("undo_words", "回退指令词", "删掉面板里最近攒进去的一句", "list", None),
         ("clear_words", "清空指令词", "将缓存面板里全部文字清掉", "list", None),
         ("polish_words", "文本整理指令词", "立即按当前整理模式整理面板里的文字（自动整理关闭或发送失败时可用）", "list", None),
@@ -64,23 +54,24 @@ CATEGORIES = [
 # 热词单独一个顶级菜单项（词条多、编辑场景不同），前端渲染到 p-hotwords panel。
 HOTWORD_CATEGORIES = [
     ("热词", "作为上下文喂给识别模型，让专业术语识别更准。改动实时生效，无需重启。", [
-        ("terms_file", "专业术语",
-         "自己维护的专有名词、行业术语、产品名等。每行一个词。",
-         "wordlist", {"file_key": "qwen_context_file", "default": "terms.txt"}),
-        ("hotwords_file", "历史热词",
-         "程序从你的口述历史里自动提取的高频专业词，可手动增删。每行一个词。",
-         "wordlist", {"file": "hotwords.txt"}),
+        ("terms_file", "专业术语", "自己维护的专有名词、行业术语、产品名等。每行一个词。", "wordlist", {
+            "file_key": "qwen_context_file",
+            "default": "terms.txt"
+        }),
+        ("hotwords_file", "历史热词", "程序从你的口述历史里自动提取的高频专业词，可手动增删。每行一个词。", "wordlist", {
+            "file": "hotwords.txt"
+        }),
     ]),
 ]
 
 _ALL_CATEGORIES = CATEGORIES + HOTWORD_CATEGORIES
 
 _TYPES = {k: t for _, _, fs in _ALL_CATEGORIES for k, _, _, t, _ in fs}
-_WORDLIST_OPTS = {}  # key -> options dict，save 时按此定位文件
+_WORDLIST_OPTS = {}                                 # key -> options dict，save 时按此定位文件
 for _, _, _fs in _ALL_CATEGORIES:
     for _k, _lbl, _desc, _t, _opts in _fs:
         if _t == "list" and isinstance(_opts, dict) and "toggle" in _opts:
-            _TYPES[_opts["toggle"]["key"]] = "bool"  # list 内联开关也要能存
+            _TYPES[_opts["toggle"]["key"]] = "bool" # list 内联开关也要能存
         if _t == "wordlist":
             _WORDLIST_OPTS[_k] = _opts or {}
 
@@ -132,16 +123,16 @@ def _parse(raw, typ):
     if typ == "bool":
         return bool(raw)
     if typ == "mic":
-        return str(raw or "").strip()  # 空串=系统默认；否则设备名
+        return str(raw or "").strip() # 空串=系统默认；否则设备名
     if typ == "list":
         seps = str(raw).replace("，", "\n").replace(",", "\n")
         return [x.strip() for x in seps.splitlines() if x.strip()]
     if typ == "wordlist":
-        # 词表专用：只按换行切（词内可含空格如 "prompt engineering"），去空行去首尾空白
+                                      # 词表专用：只按换行切（词内可含空格如 "prompt engineering"），去空行去首尾空白
         return [ln.strip() for ln in str(raw).splitlines() if ln.strip()]
     raw = str(raw).strip()
     if typ == "int":
-        return int(float(raw))       # 容忍 "300.0"
+        return int(float(raw))        # 容忍 "300.0"
     if typ == "float":
         return float(raw)
     return raw
@@ -181,20 +172,27 @@ def _field_value(k, t, cfg, cfg_dir):
 
 
 def _cats_data(cats, cfg, cfg_dir):
-    return [{"title": title, "caption": caption,
-             "fields": [{"key": k, "label": lbl, "desc": desc, "type": t,
-                         "options": _norm_list_opts(opts, cfg) if t == "list" else _norm_opts(opts, t),
-                         "value": _field_value(k, t, cfg, cfg_dir)}
-                        for k, lbl, desc, t, opts in fields]}
-            for title, caption, fields in cats]
+    return [{
+        "title":
+        title,
+        "caption":
+        caption,
+        "fields": [{
+            "key": k,
+            "label": lbl,
+            "desc": desc,
+            "type": t,
+            "options": _norm_list_opts(opts, cfg) if t == "list" else _norm_opts(opts, t),
+            "value": _field_value(k, t, cfg, cfg_dir)
+        } for k, lbl, desc, t, opts in fields]
+    } for title, caption, fields in cats]
 
 
 def settings_data(cfg, cfg_dir):
     """喂前端两个 tab 的结构：settings=命令词、hotwords=热词。
     cfg_dir 是 config.json 所在目录，用于解析 wordlist 字段的相对文件路径。"""
     cfg_dir = Path(cfg_dir)
-    return {"settings": _cats_data(CATEGORIES, cfg, cfg_dir),
-            "hotwords": _cats_data(HOTWORD_CATEGORIES, cfg, cfg_dir)}
+    return {"settings": _cats_data(CATEGORIES, cfg, cfg_dir), "hotwords": _cats_data(HOTWORD_CATEGORIES, cfg, cfg_dir)}
 
 
 def wordlists(cfg, cfg_dir):
@@ -237,8 +235,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         cf = td / "config.json"
-        cf.write_text('{"ptt_key":"f8","ptt_hold_seconds":0.3,"paste":true,"unknown":1,"qwen_context_file":"terms.txt"}',
-                      encoding="utf-8")
+        cf.write_text('{"ptt_key":"f8","ptt_hold_seconds":0.3,"paste":true,"unknown":1,"qwen_context_file":"terms.txt"}', encoding="utf-8")
         (td / "terms.txt").write_text("claude\nopenai\n", encoding="utf-8")
         # 热词文件在真实运行中是 _resolve("hotwords.txt")，自检时把它重定向到临时目录。
         with patch("saymore.paths._resolve", lambda name: td / name):
@@ -249,15 +246,12 @@ if __name__ == "__main__":
             terms_field = next(f for cat in data["hotwords"] for f in cat["fields"] if f["key"] == "terms_file")
             assert terms_field["value"] == ["claude", "openai"], terms_field
             hot_field = next(f for cat in data["hotwords"] for f in cat["fields"] if f["key"] == "hotwords_file")
-            assert hot_field["value"] == [], hot_field  # 文件不存在→空
-            assert wordlists(json.loads(cf.read_text(encoding="utf-8")), td) == {
-                "terms_file": ["claude", "openai"], "hotwords_file": []}
-            # 命令词分类里不应出现 wordlist 字段
+            assert hot_field["value"] == [], hot_field                              # 文件不存在→空
+            assert wordlists(json.loads(cf.read_text(encoding="utf-8")), td) == {"terms_file": ["claude", "openai"], "hotwords_file": []}
+                                                                                    # 命令词分类里不应出现 wordlist 字段
             assert not any(f["type"] == "wordlist" for cat in data["settings"] for f in cat["fields"])
-            # 保存：命令词写 config，词表写文件（不动 config）
-            save(cf, {"ptt_key": "ctrl+space", "bogus": "x",
-                      "terms_file": "claude\nopenai\nanthropic",
-                      "hotwords_file": "热词一\n热词二"})
+                                                                                    # 保存：命令词写 config，词表写文件（不动 config）
+            save(cf, {"ptt_key": "ctrl+space", "bogus": "x", "terms_file": "claude\nopenai\nanthropic", "hotwords_file": "热词一\n热词二"})
             saved = json.loads(cf.read_text(encoding="utf-8"))
             assert saved["ptt_key"] == "ctrl+space" and saved["paste"] is True \
                 and saved["unknown"] == 1 and "bogus" not in saved, saved
