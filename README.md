@@ -26,6 +26,29 @@
 
 这个版本只验证过源码启动方式，以及编译的绿色版exe。
 
+### 自己编译绿色版
+
+本仓库自带打包脚本，需要 Windows + Python 3.9+；PyInstaller 等依赖由脚本按需安装。
+
+```powershell
+.\build.ps1              # 新建 .venv-build 装运行时依赖后打包
+.\build.ps1 -UseDevVenv  # 直接复用已配好依赖的 .venv
+.\build.ps1 -UseDevVenv -NoZip  # 还额外不压缩zip
+```
+
+产物：`dist\Saymore\`（双击 `Saymore.exe` 即用，免安装）和 `dist\Saymore-Portable-<版本>.zip`（附 `.sha256.txt`）。onedir 打包，默认不带模型，首次启动自动下载；压缩优先用 7-Zip（带 `-mcu=on`，保证中文文件名不乱码），没有则退回系统 `tar.exe`。
+
+| 参数 | 作用 |
+| :--- | :--- |
+| `-UseDevVenv` | 复用现有 `.venv`，不新建 `.venv-build` |
+| `-IncludeModels` | 把 `models\` 一起打包，生成完整离线版（+约 1.5 GB） |
+| `-NoZip` | 只生成 `dist\Saymore`，不压缩 |
+| `-RebuildVenv` | 强制重建 `.venv-build` |
+| `-Version x.y.z` | 覆盖版本号，默认读 `saymore/version.py` |
+
+> [!TIP]
+> 脚本会清理一次开发态文件，但试跑过 `dist\Saymore\Saymore.exe` 后会重新生成 `config.json`、`logs\`、`.webview2\` 和模型文件，重新压缩发布包前先删掉它们。
+
 ## 简介
 
 Saymore 是一款面向 Windows 的纯本地中文语音输入与口述整理软件，具备**语音识别 + 文本整理 + 自定义术语 + 上下文语境识别 + 历史热词提炼**等功能。其中文本整理功能除了最基本的去口水词、重复词、纠错、标点符号修正等之外，还增加了4种整理方式，包括最能保留用户原始说话风格的轻度整理、将口语转换为书面化风格的深度整理、邮件格式整理、00后语言风格整理。目前程序只有windows客户端（mac和linux随后推出），安装后常驻后台，**按住快捷键说话、松开停止并自动发送到光标处**（默认 Caps Lock，按键和长按阈值都可配置），录音期间才访问麦克风。使用普通cpu可流畅运行，使用4G显存的GPU可以提高一倍的速度。
